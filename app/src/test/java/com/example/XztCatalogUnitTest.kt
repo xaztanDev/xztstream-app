@@ -20,7 +20,9 @@ import com.example.provider.ProviderPost
 import com.example.provider.ProviderSchemaValidator
 import com.example.provider.ProviderStream
 import com.example.provider.ProviderSubtitle
+import com.example.provider.ProviderExternalIds
 import com.example.provider.normalizedLanguage
+import com.example.provider.selectPlayableProviderStreams
 import com.example.provider.selectHlsProviderStream
 import com.example.provider.SchemaValidationResult
 import com.example.ui.components.formatDurationMs
@@ -228,6 +230,40 @@ class XztCatalogUnitTest {
 
         assertEquals(hls, selectHlsProviderStream(listOf(mp4, unsafe, hls)))
         assertNull(selectHlsProviderStream(listOf(mp4, unsafe)))
+    }
+
+    @Test
+    fun providerStreamSelection_acceptsHlsAndMp4AndPrefersHls() {
+        val mp4 = ProviderStream(
+            server = "MP4",
+            link = "https://cdn.example/video.mp4?token=abc",
+            type = "mp4"
+        )
+        val hls = ProviderStream(
+            server = "HLS",
+            link = "https://cdn.example/video.m3u8?token=abc",
+            type = "m3u8"
+        )
+        val unsupported = ProviderStream(
+            server = "Page",
+            link = "https://cdn.example/watch",
+            type = "html"
+        )
+
+        assertEquals(listOf(hls, mp4), selectPlayableProviderStreams(listOf(mp4, unsupported, hls)))
+    }
+
+    @Test
+    fun providerExternalIds_extractsKnownImdbAndTmdbIds() {
+        assertEquals(
+            ProviderExternalIds(imdbId = "tt33764258"),
+            ProviderExternalIds.fromTitleId("tt33764258")
+        )
+        assertEquals(
+            ProviderExternalIds(tmdbId = "12345"),
+            ProviderExternalIds.fromTitleId("12345")
+        )
+        assertEquals(ProviderExternalIds(), ProviderExternalIds.fromTitleId("xzt-title-id"))
     }
 
     @Test

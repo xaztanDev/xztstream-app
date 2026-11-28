@@ -93,7 +93,10 @@ import androidx.media3.common.TrackGroup
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -135,14 +138,31 @@ fun PlayerScreen(
     val view = LocalView.current
     val activity = remember(context) { context.findActivity() }
 
-    if (initialState.isLoading) {
+    if (initialState.isLoading && initialState.activeStreamUrl.isBlank()) {
         Box(
             modifier = modifier
                 .fillMaxSize()
                 .background(colorScheme.background),
             contentAlignment = Alignment.Center
         ) {
-            CircularProgressIndicator(color = colorScheme.primary)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(color = colorScheme.primary)
+                Text(
+                    text = "Menghubungkan ke server stream\n(Mencari provider terbaik...)",
+                    color = TextPrimary,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                initialState.activeProviderName?.let { providerName ->
+                    Text(
+                        text = "Mencoba: $providerName",
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
         }
         return
     }
@@ -152,8 +172,10 @@ fun PlayerScreen(
         ErrorRecoveryScreen(
             title = "Stream Unavailable",
             message = initialState.errorMessage ?: "Stream tidak tersedia untuk provider ini.",
-            primaryActionLabel = "Go Back",
-            onPrimaryAction = onBack,
+            primaryActionLabel = "Coba Lagi",
+            onPrimaryAction = { viewModel.loadStreamTarget() },
+            secondaryActionLabel = "Kembali",
+            onSecondaryAction = onBack,
             modifier = modifier
         )
         return
@@ -184,8 +206,12 @@ fun PlayerScreen(
 
     val trackSelector = remember { DefaultTrackSelector(context) }
     val exoPlayer = remember(context) {
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent("XZTstream/Android")
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         ExoPlayer.Builder(context)
             .setTrackSelector(trackSelector)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
     }
 
@@ -275,12 +301,18 @@ fun PlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (viewModel.tryNextStream()) {
+                    isBuffering = true
+                    isPlaying = true
+                    playerError = null
+                    return
+                }
                 isBuffering = false
                 isPlaying = false
                 playerError = if (networkStatus == NetworkStatus.OFFLINE) {
                     "You are offline. Reconnect to stream \"${media.title}\" or retry once signal returns."
                 } else {
-                    "Stream failed to load (${error.errorCodeName}). Check your connection or try the backup mirror."
+                    "Stream gagal dimuat (${error.errorCodeName}). Semua provider dan stream yang tersedia sudah dicoba."
                 }
             }
         }

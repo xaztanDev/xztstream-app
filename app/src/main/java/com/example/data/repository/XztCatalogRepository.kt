@@ -32,7 +32,11 @@ import com.example.provider.BuiltInProviders
 import com.example.provider.ProviderManifestEntry
 import com.example.provider.ProviderManifestParser
 import com.example.provider.ProviderStream
+import com.example.provider.selectPlayableProviderStreams
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,7 +45,14 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
+
+data class ResolvedProviderStream(
+    val providerId: String,
+    val providerName: String,
+    val stream: ProviderStream
+)
 
 class XztCatalogRepository(
     private val dao: XztDao,
@@ -283,17 +294,85 @@ class XztCatalogRepository(
 
     suspend fun resolvePlaybackStreams(
         title: MediaTitle,
-        baseUrl: String
-    ): Result<List<ProviderStream>> = withContext(Dispatchers.IO) {
-        val providerId = activeProviderId.first()
-        val contentType = title.contentType
-        val remoteResult = streamApiService.fetchProviderStreams(
-            providerId = providerId,
-            link = title.id,
-            contentType = contentType,
-            baseUrl = baseUrl
-        )
-        remoteResult
+        baseUrl: String,
+        onProviderAttempt: (String) -> Unit = {}
+    ): Result<List<ResolvedProviderStream>> = withContext(Dispatchers.IO) {
+        val externalIds = streamApiService.resolveProviderExternalIds(title)
+        val configuredProviders = dao.getAllProvidersOnce()
+            .filterNot { it.disabled }
+            .sortedByDescending { it.isActive }
+            .map { it.value to it.displayName }
+            .ifEmpty { listOf(DEFAULT_PROVIDER_ID to DEFAULT_PROVIDER_NAME) }
+        val providerLinks = listOf(title.id, externalIds.imdbId, externalIds.tmdbId)
+            .filterNotNull()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val resolvedStreams = mutableListOf<ResolvedProviderStream>()
+        var lastFailure: Throwable? = null
+
+        for ((providerId, providerName) in configuredProviders) {
+            for (providerLink in providerLinks) {
+                val idType = when {
+                    providerLink.equals(externalIds.imdbId, ignoreCase = true) -> "IMDb"
+                    providerLink == externalIds.tmdbId -> "TMDB"
+                    else -> null
+                }
+                onProviderAttempt(
+                    if (idType == null) providerName else "$providerName ($idType ID)"
+                )
+                val streamsResult = try {
+                    withTimeout(PROVIDER_RESOLUTION_TIMEOUT_MS) {
+                        streamApiService.fetchProviderStreams(
+                            providerId = providerId,
+                            link = providerLink,
+                            contentType = title.contentType,
+                            baseUrl = baseUrl,
+                            externalIds = externalIds
+                        )
+                    }
+                } catch (timeout: TimeoutCancellationException) {
+                    lastFailure = timeout
+                    Log.w(TAG, "Provider $providerName timed out while resolving ${title.id}.", timeout)
+                    continue
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    lastFailure = error
+                    Log.w(TAG, "Provider $providerName failed while resolving ${title.id}.", error)
+                    continue
+                }
+
+                val streamFailure = streamsResult.exceptionOrNull()
+                if (streamFailure != null) {
+                    if (streamFailure is CancellationException) throw streamFailure
+                    lastFailure = streamFailure
+                    Log.w(TAG, "Provider $providerName returned a resolution error.", streamFailure)
+                    continue
+                }
+
+                val playableStreams = selectPlayableProviderStreams(streamsResult.getOrNull().orEmpty())
+                if (playableStreams.isEmpty()) {
+                    Log.w(TAG, "Provider $providerName returned no supported stream for ${title.id}.")
+                    continue
+                }
+                resolvedStreams += playableStreams.map { stream ->
+                    ResolvedProviderStream(providerId, providerName, stream)
+                }
+                break
+            }
+        }
+
+        if (resolvedStreams.isNotEmpty()) {
+            Result.success(resolvedStreams)
+        } else {
+            Result.failure(
+                IllegalStateException(
+                    "Stream tidak tersedia untuk provider ini.",
+                    lastFailure
+                )
+            )
+        }
     }
 
     suspend fun ensureTitleDetailsLoaded(titleId: String) = withContext(Dispatchers.IO) {
@@ -586,6 +665,9 @@ class XztCatalogRepository(
 
     companion object {
         const val DEFAULT_PROVIDER_ID = "xzt_main"
+        private const val DEFAULT_PROVIDER_NAME = "XZTstream Main"
+        private const val PROVIDER_RESOLUTION_TIMEOUT_MS = 8_000L
+        private const val TAG = "XztCatalogRepository"
         val AVAILABLE_GENRES = listOf(
             "Action",
             "Adventure",

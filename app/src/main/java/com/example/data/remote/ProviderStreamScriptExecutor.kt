@@ -23,7 +23,9 @@ internal class ProviderStreamScriptExecutor(context: Context) {
         origin: String,
         providerId: String,
         link: String,
-        type: String
+        type: String,
+        tmdbId: String?,
+        imdbId: String?
     ): String = withTimeout(EXECUTION_TIMEOUT_MS) {
         withContext(Dispatchers.Main.immediate) {
             val webView = WebView(appContext)
@@ -75,7 +77,9 @@ internal class ProviderStreamScriptExecutor(context: Context) {
                             type: ${JSONObject.quote(type)},
                             providerContext: {
                                 providerId: ${JSONObject.quote(providerId)},
-                                baseUrl: ${JSONObject.quote(origin)}
+                                    baseUrl: ${JSONObject.quote(origin)},
+                                    tmdbId: ${JSONObject.quote(tmdbId.orEmpty())},
+                                    imdbId: ${JSONObject.quote(imdbId.orEmpty())}
                             }
                         })).then(function(streams) {
                             if (!Array.isArray(streams)) {

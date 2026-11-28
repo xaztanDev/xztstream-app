@@ -2,12 +2,14 @@ package com.example.data.remote
 
 import android.content.Context
 import android.util.Log
+import com.example.BuildConfig
 import com.example.domain.model.ArtworkKey
 import com.example.domain.model.ContentType
 import com.example.domain.model.MediaTitle
 import com.example.domain.model.ShelfCategory
 import com.example.domain.model.StreamSource
 import com.example.provider.ProviderStream
+import com.example.provider.ProviderExternalIds
 import com.example.provider.ProviderManifestEntry
 import com.example.provider.ProviderManifestParser
 import com.squareup.moshi.Json
@@ -30,6 +32,8 @@ import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.GET
+import retrofit2.http.Header
+import retrofit2.http.Query
 import retrofit2.http.Url
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -70,6 +74,22 @@ data class CinemetaMetaDto(
     @Json(name = "director") val director: List<String>? = null
 )
 
+@JsonClass(generateAdapter = true)
+data class TmdbFindResponse(
+    @Json(name = "movie_results") val movieResults: List<TmdbFindResult>? = null,
+    @Json(name = "tv_results") val tvResults: List<TmdbFindResult>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbFindResult(
+    @Json(name = "id") val id: Long? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbExternalIdsResponse(
+    @Json(name = "imdb_id") val imdbId: String? = null
+)
+
 data class RemoteCatalogPage(
     val titles: List<MediaTitle>,
     val hasMore: Boolean
@@ -89,11 +109,25 @@ interface StreamBackendApi {
 
     @GET
     suspend fun getRaw(@Url endpointUrl: String): Response<ResponseBody>
+
+    @GET
+    suspend fun findTmdbByExternalId(
+        @Url endpointUrl: String,
+        @Header("Authorization") authorization: String,
+        @Query("external_source") externalSource: String
+    ): Response<ResponseBody>
+
+    @GET
+    suspend fun getTmdbExternalIds(
+        @Url endpointUrl: String,
+        @Header("Authorization") authorization: String
+    ): Response<ResponseBody>
 }
 
 class StreamApiService(
     private val defaultBaseUrl: String = DEFAULT_BASE_API_URL,
-    private val applicationContext: Context? = null
+    private val applicationContext: Context? = null,
+    private val tmdbAccessToken: String = BuildConfig.TMDB_ACCESS_TOKEN
 ) {
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -102,6 +136,8 @@ class StreamApiService(
     private val healthAdapter = moshi.adapter(StreamApiHealthResponse::class.java)
     private val cinemetaCatalogAdapter = moshi.adapter(CinemetaCatalogResponse::class.java)
     private val cinemetaMetaAdapter = moshi.adapter(CinemetaMetaEnvelope::class.java)
+    private val tmdbFindAdapter = moshi.adapter(TmdbFindResponse::class.java)
+    private val tmdbExternalIdsAdapter = moshi.adapter(TmdbExternalIdsResponse::class.java)
     private val providerStreamsAdapter = moshi.adapter<List<ProviderStream>>(
         Types.newParameterizedType(List::class.java, ProviderStream::class.java)
     )
@@ -282,16 +318,17 @@ class StreamApiService(
         providerId: String,
         link: String,
         contentType: ContentType,
-        baseUrl: String = defaultBaseUrl
+        baseUrl: String = defaultBaseUrl,
+        externalIds: ProviderExternalIds = ProviderExternalIds.fromTitleId(link)
     ): Result<List<ProviderStream>> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             require(providerId.matches(Regex("[A-Za-z0-9_-]+"))) {
                 "Invalid provider ID."
             }
             val context = applicationContext
                 ?: throw IllegalStateException("Provider stream execution requires an Android context.")
             val normalized = normalizeBaseUrl(baseUrl)
-            withTimeout(25_000L) {
+            Result.success(withTimeout(25_000L) {
                 val response = api.getRaw("$normalized/dist/$providerId/stream.js")
                 if (!response.isSuccessful) {
                     throw IllegalStateException("Provider stream script HTTP ${response.code()}")
@@ -307,13 +344,74 @@ class StreamApiService(
                     origin = normalized,
                     providerId = providerId,
                     link = link,
-                    type = if (contentType == ContentType.SERIES) "series" else "movie"
+                    type = if (contentType == ContentType.SERIES) "series" else "movie",
+                    tmdbId = externalIds.tmdbId,
+                    imdbId = externalIds.imdbId
                 )
                 providerStreamsAdapter.fromJson(json)
                     ?: throw IllegalStateException("Provider returned malformed stream data.")
-            }
+            })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Result.failure<List<ProviderStream>>(error)
         }
     }
+
+    suspend fun resolveProviderExternalIds(title: MediaTitle): ProviderExternalIds =
+        withContext(Dispatchers.IO) {
+            val knownIds = ProviderExternalIds.fromTitleId(title.id)
+            val token = tmdbAccessToken.trim()
+            if (
+                token.isEmpty() ||
+                token.startsWith("YOUR_", ignoreCase = true) ||
+                (knownIds.tmdbId == null && knownIds.imdbId == null)
+            ) {
+                return@withContext knownIds
+            }
+
+            var resolvedIds = knownIds
+            try {
+                withTimeout(TMDb_REQUEST_TIMEOUT_MS) {
+                    val authorization = "Bearer $token"
+                    val mediaPath = if (title.contentType == ContentType.SERIES) "tv" else "movie"
+                    val tmdbId = knownIds.tmdbId ?: run {
+                        val findResponse = api.findTmdbByExternalId(
+                            endpointUrl = "$TMDB_API_BASE/find/${knownIds.imdbId}",
+                            authorization = authorization,
+                            externalSource = "imdb_id"
+                        )
+                        val findJson = readSuccessfulJson(findResponse, "TMDB ID lookup")
+                        val findResult = tmdbFindAdapter.fromJson(findJson)
+                            ?: throw IllegalArgumentException("Malformed TMDB find response.")
+                        val result = if (mediaPath == "tv") {
+                            findResult.tvResults?.firstOrNull() ?: findResult.movieResults?.firstOrNull()
+                        } else {
+                            findResult.movieResults?.firstOrNull() ?: findResult.tvResults?.firstOrNull()
+                        }
+                        result?.id?.toString()
+                            ?: throw IllegalStateException("TMDB did not find an ID for ${title.id}.")
+                    }
+                    resolvedIds = resolvedIds.copy(tmdbId = tmdbId)
+
+                    val idsResponse = api.getTmdbExternalIds(
+                        endpointUrl = "$TMDB_API_BASE/$mediaPath/$tmdbId/external_ids",
+                        authorization = authorization
+                    )
+                    val idsJson = readSuccessfulJson(idsResponse, "TMDB external IDs")
+                    val externalIds = tmdbExternalIdsAdapter.fromJson(idsJson)
+                        ?: throw IllegalArgumentException("Malformed TMDB external IDs response.")
+                    resolvedIds = resolvedIds.copy(
+                        imdbId = externalIds.imdbId?.takeIf { it.isNotBlank() } ?: resolvedIds.imdbId
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "TMDB external ID lookup failed for ${title.id}; using known IDs.", error)
+            }
+            resolvedIds
+        }
 
     suspend fun fetchTitleDetails(id: String, type: ContentType): Result<MediaTitle> =
         withContext(Dispatchers.IO) {
@@ -409,6 +507,18 @@ class StreamApiService(
         if (reader.peek() != JsonReader.Token.END_DOCUMENT) {
             throw IllegalArgumentException("$payloadName response contains trailing data.")
         }
+    }
+
+    private fun readSuccessfulJson(
+        response: Response<ResponseBody>,
+        payloadName: String
+    ): String {
+        if (!response.isSuccessful) {
+            throw IllegalStateException("$payloadName HTTP ${response.code()}")
+        }
+        val rawJson = response.body()?.string().orEmpty()
+        requireJsonObject(rawJson, payloadName)
+        return rawJson
     }
 
     fun parseHealthJson(rawJson: String): Result<StreamApiHealthResponse> {
@@ -589,6 +699,7 @@ class StreamApiService(
     companion object {
         private const val TAG = "StreamApiService"
         private const val FEED_REQUEST_TIMEOUT_MS = 8_000L
+        private const val TMDb_REQUEST_TIMEOUT_MS = 6_000L
         private const val FEED_PAGE_SIZE = 20
         const val DEFAULT_BASE_API_URL = "https://backend-for-xztstream3.vercel.app"
         private const val MAX_PROVIDER_SCRIPT_LENGTH = 2_000_000
@@ -596,6 +707,7 @@ class StreamApiService(
         private const val CINEMETA_TOP_SERIES = "https://cinemeta-catalogs.strem.io/top/catalog/series/top.json"
         private const val CINEMETA_FEATURED_MOVIES = "https://cinemeta-catalogs.strem.io/imdbRating/catalog/movie/imdbRating.json"
         private const val CINEMETA_V3_BASE = "https://v3-cinemeta.strem.io"
+        private const val TMDB_API_BASE = "https://api.themoviedb.org/3"
 
         fun normalizeBaseUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim().trimEnd('/')

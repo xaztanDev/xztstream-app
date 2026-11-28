@@ -7,10 +7,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.preferences.UserSettings
 import com.example.data.preferences.UserSettingsStore
 import com.example.data.repository.XztCatalogRepository
+import com.example.data.repository.ResolvedProviderStream
 import com.example.domain.model.MediaTitle
 import com.example.domain.model.NetworkStatus
 import com.example.provider.ProviderSubtitle
-import com.example.provider.selectHlsProviderStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,6 +25,9 @@ data class PlayerInitialState(
     val media: MediaTitle? = null,
     val resumePositionMs: Long = 0L,
     val activeStreamUrl: String = "",
+    val activeProviderName: String? = null,
+    val availableStreams: List<ResolvedProviderStream> = emptyList(),
+    val activeStreamIndex: Int = 0,
     val streamSubtitles: List<ProviderSubtitle> = emptyList(),
     val errorMessage: String? = null
 )
@@ -60,7 +64,7 @@ class PlayerViewModel(
 
     fun loadStreamTarget() {
         viewModelScope.launch {
-            _state.value = _state.value.copy(isLoading = true, errorMessage = null)
+            _state.value = PlayerInitialState(isLoading = true)
             val currentSettings = settingsStore.settings.first()
             val title = repository.getTitleById(titleId)
             if (title == null) {
@@ -70,11 +74,25 @@ class PlayerViewModel(
                 )
                 return@launch
             }
-            val streamsResult = repository.resolvePlaybackStreams(
-                title = title,
-                baseUrl = currentSettings.baseApiUrl
-            )
-            val stream = streamsResult.getOrElse { error ->
+            val streamsResult: Result<List<ResolvedProviderStream>> = try {
+                repository.resolvePlaybackStreams(
+                    title = title,
+                    baseUrl = currentSettings.baseApiUrl,
+                    onProviderAttempt = { providerName ->
+                        _state.value = _state.value.copy(
+                            isLoading = true,
+                            media = title,
+                            activeProviderName = providerName,
+                            errorMessage = null
+                        )
+                    }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            val streams = streamsResult.getOrElse { error ->
                 Log.e(TAG, "Provider stream resolution failed for $titleId.", error)
                 _state.value = PlayerInitialState(
                     isLoading = false,
@@ -83,8 +101,8 @@ class PlayerViewModel(
                 )
                 return@launch
             }
-            val hlsStream = selectHlsProviderStream(stream)
-            if (hlsStream == null) {
+            val firstStream = streams.firstOrNull()
+            if (firstStream == null) {
                 _state.value = PlayerInitialState(
                     isLoading = false,
                     media = title,
@@ -102,15 +120,33 @@ class PlayerViewModel(
                     0L
                 }
             }
+            val firstProviderStream = firstStream.stream
             _state.value = PlayerInitialState(
                 isLoading = false,
                 media = title,
                 resumePositionMs = savedMs,
-                activeStreamUrl = hlsStream.link,
-                streamSubtitles = hlsStream.subtitles,
+                activeStreamUrl = firstProviderStream.link,
+                activeProviderName = firstStream.providerName,
+                availableStreams = streams,
+                streamSubtitles = firstProviderStream.subtitles,
                 errorMessage = null
             )
         }
+    }
+
+    fun tryNextStream(): Boolean {
+        val current = _state.value
+        val nextIndex = current.activeStreamIndex + 1
+        val next = current.availableStreams.getOrNull(nextIndex) ?: return false
+        _state.value = current.copy(
+            isLoading = false,
+            activeStreamUrl = next.stream.link,
+            activeProviderName = next.providerName,
+            activeStreamIndex = nextIndex,
+            streamSubtitles = next.stream.subtitles,
+            errorMessage = null
+        )
+        return true
     }
 
     fun persistProgress(positionMs: Long, durationMs: Long) {

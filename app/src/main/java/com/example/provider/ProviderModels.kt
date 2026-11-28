@@ -60,6 +60,24 @@ data class ProviderStream(
     @Json(name = "subtitles") val subtitles: List<ProviderSubtitle> = emptyList()
 )
 
+data class ProviderExternalIds(
+    val tmdbId: String? = null,
+    val imdbId: String? = null
+) {
+    companion object {
+        fun fromTitleId(id: String): ProviderExternalIds {
+            val normalizedId = id.trim()
+            return when {
+                normalizedId.matches(Regex("tt\\d+")) ->
+                    ProviderExternalIds(imdbId = normalizedId)
+                normalizedId.matches(Regex("\\d+")) ->
+                    ProviderExternalIds(tmdbId = normalizedId)
+                else -> ProviderExternalIds()
+            }
+        }
+    }
+}
+
 @JsonClass(generateAdapter = true)
 data class ProviderSubtitle(
     @Json(name = "language") val language: String? = null,
@@ -87,6 +105,23 @@ fun selectHlsProviderStream(streams: List<ProviderStream>): ProviderStream? =
             (stream.link.startsWith("https://", ignoreCase = true) ||
                 stream.link.startsWith("http://", ignoreCase = true))
     }
+
+fun selectPlayableProviderStreams(streams: List<ProviderStream>): List<ProviderStream> {
+    val playable = streams.filter { stream ->
+        val url = stream.link.substringBefore('?').substringBefore('#')
+        val validHttpUrl = stream.link.startsWith("https://", ignoreCase = true) ||
+            stream.link.startsWith("http://", ignoreCase = true)
+        val hls = stream.type.equals("m3u8", ignoreCase = true) ||
+            url.endsWith(".m3u8", ignoreCase = true)
+        val mp4 = stream.type.equals("mp4", ignoreCase = true) ||
+            url.endsWith(".mp4", ignoreCase = true)
+        validHttpUrl && (hls || mp4)
+    }
+    return playable.sortedByDescending { stream ->
+        stream.type.equals("m3u8", ignoreCase = true) ||
+            stream.link.substringBefore('?').substringBefore('#').endsWith(".m3u8", ignoreCase = true)
+    }
+}
 
 data class ProviderEpisodeLink(
     val title: String,
