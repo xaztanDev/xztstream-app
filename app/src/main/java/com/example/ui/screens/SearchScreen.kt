@@ -280,6 +280,7 @@ fun SearchScreen(
         }
     }
 }
+}
 
 @Composable
 fun FacetChip(
@@ -415,4 +416,3 @@ fun SearchResultRow(
         }
         }
     }
-}
