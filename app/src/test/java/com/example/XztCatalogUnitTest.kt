@@ -5,6 +5,8 @@ import com.example.data.backup.BackupSettingsDto
 import com.example.data.backup.XztBackupPayload
 import com.example.data.backup.XztBackupSerializer
 import com.example.data.catalog.VerifiedCinemaCatalog
+import com.example.data.local.toDomain
+import com.example.data.local.toEntity
 import com.example.data.remote.CatalogSchemaValidator
 import com.example.data.remote.RemoteCatalogEnvelope
 import com.example.data.remote.RemoteTitleDto
@@ -57,7 +59,8 @@ class XztCatalogUnitTest {
             rating = 8.8,
             contentType = "MOVIE",
             genres = listOf("Sci-Fi", "Thriller"),
-            streamUrl = "https://example.com/stream.m3u8"
+            streamUrl = "https://example.com/stream.m3u8",
+            imdbId = "tt33764258"
         )
         val result = CatalogSchemaValidator.validateAndMap(
             RemoteCatalogEnvelope(version = "0.0.0.0", items = listOf(invalidUrlDto, validDto))
@@ -65,6 +68,16 @@ class XztCatalogUnitTest {
         assertTrue(result.isSuccess)
         assertEquals(1, result.getOrThrow().size)
         assertEquals("Obsidian Signal", result.getOrThrow().first().title)
+        assertEquals("tt33764258", result.getOrThrow().first().imdbId)
+    }
+
+    @Test
+    fun catalogEntity_roundTripsImdbId() {
+        val title = VerifiedCinemaCatalog.titles.first().copy(imdbId = "tt33764258")
+
+        val restored = title.toEntity(cachedAt = 123L).toDomain()
+
+        assertEquals("tt33764258", restored.imdbId)
     }
 
     @Test

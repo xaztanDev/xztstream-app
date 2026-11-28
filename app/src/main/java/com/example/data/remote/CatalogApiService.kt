@@ -49,7 +49,8 @@ data class RemoteTitleDto(
     @Json(name = "audioLanguages") val audioLanguages: List<String>? = null,
     @Json(name = "posterUrl") val posterUrl: String? = null,
     @Json(name = "backdropUrl") val backdropUrl: String? = null,
-    @Json(name = "isFeaturedHero") val isFeaturedHero: Boolean? = null
+    @Json(name = "isFeaturedHero") val isFeaturedHero: Boolean? = null,
+    @Json(name = "imdbId") val imdbId: String? = null
 )
 
 interface CatalogProxyApi {
@@ -126,7 +127,9 @@ object CatalogSchemaValidator {
             artworkKey = artworkFallback,
             posterUrl = dto.posterUrl?.takeIf { isValidHttpUrl(it) },
             backdropUrl = dto.backdropUrl?.takeIf { isValidHttpUrl(it) },
-            isFeaturedHero = dto.isFeaturedHero ?: false
+            isFeaturedHero = dto.isFeaturedHero ?: false,
+            imdbId = dto.imdbId?.trim()?.takeIf { it.matches(Regex("tt\\d+")) }
+                ?: id.takeIf { it.matches(Regex("tt\\d+")) }
         )
     }
 

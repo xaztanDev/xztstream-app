@@ -298,6 +298,17 @@ class XztCatalogRepository(
         onProviderAttempt: (String) -> Unit = {}
     ): Result<List<ResolvedProviderStream>> = withContext(Dispatchers.IO) {
         val externalIds = streamApiService.resolveProviderExternalIds(title)
+        val imdbId = externalIds.imdbId?.takeIf { it.matches(Regex("tt\\d+")) }
+        if (imdbId != null && imdbId != title.imdbId) {
+            dao.updateCatalogImdbId(title.id, imdbId)
+            searchDiscoveredTitles.update { discovered ->
+                if (title.id in discovered) {
+                    discovered + (title.id to title.copy(imdbId = imdbId))
+                } else {
+                    discovered
+                }
+            }
+        }
         val configuredProviders = dao.getAllProvidersOnce()
             .filterNot { it.disabled }
             .sortedByDescending { it.isActive }

@@ -107,6 +107,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.example.BuildConfig
 import com.example.data.preferences.AppLanguage
 import com.example.domain.model.NetworkStatus
 import com.example.provider.normalizedLanguage
@@ -118,7 +119,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.XztMotion
 import com.example.ui.viewmodel.PlayerViewModel
-import com.example.ui.viewmodel.PlayerMode
+import com.example.ui.viewmodel.PlayerEngineMode
 import kotlinx.coroutines.delay
 
 private data class SelectableTrackOption(
@@ -270,7 +271,8 @@ fun PlayerScreen(
     }
 
     // Keep screen awake while playing
-    val shouldKeepScreenOn = isPlaying || initialState.playerMode == PlayerMode.WEBVIEW
+    val shouldKeepScreenOn = isPlaying ||
+        initialState.playerEngineMode == PlayerEngineMode.WEBVIEW_EMBED
     DisposableEffect(shouldKeepScreenOn, activity) {
         val window = activity?.window
         if (shouldKeepScreenOn) {
@@ -287,11 +289,11 @@ fun PlayerScreen(
     DisposableEffect(
         exoPlayer,
         initialState.activeStreamUrl,
-        initialState.playerMode,
+        initialState.playerEngineMode,
         initialState.resumePositionMs
     ) {
         playerError = null
-        if (initialState.playerMode == PlayerMode.WEBVIEW) {
+        if (initialState.playerEngineMode == PlayerEngineMode.WEBVIEW_EMBED) {
             exoPlayer.pause()
             isPlaying = false
             isBuffering = false
@@ -440,7 +442,7 @@ fun PlayerScreen(
             }
             .testTag("player_root")
     ) {
-        if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+        if (initialState.playerEngineMode == PlayerEngineMode.NATIVE_EXOPLAYER) {
             AndroidView(
                 factory = { ctx ->
                     PlayerView(ctx).apply {
@@ -600,7 +602,7 @@ fun PlayerScreen(
                     }
                 }
 
-                if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                if (initialState.playerEngineMode == PlayerEngineMode.NATIVE_EXOPLAYER) {
                     // Center Transport Controls
                     Row(
                         modifier = Modifier.align(Alignment.Center),
@@ -693,7 +695,9 @@ fun PlayerScreen(
                                 .fillMaxWidth()
                                 .testTag("player_server_selector")
                         ) {
-                            val modeLabel = if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                            val modeLabel = if (
+                                initialState.playerEngineMode == PlayerEngineMode.NATIVE_EXOPLAYER
+                            ) {
                                 "Native ExoPlayer"
                             } else {
                                 "WebView (direct stream)"
@@ -713,8 +717,8 @@ fun PlayerScreen(
                                 onClick = {
                                     serverMenuExpanded = false
                                     playerError = null
-                                    viewModel.selectPlayerMode(
-                                        PlayerMode.EXOPLAYER,
+                                    viewModel.selectPlayerEngine(
+                                        PlayerEngineMode.NATIVE_EXOPLAYER,
                                         exoPlayer.currentPosition
                                     )
                                 }
@@ -724,8 +728,8 @@ fun PlayerScreen(
                                 onClick = {
                                     serverMenuExpanded = false
                                     playerError = null
-                                    viewModel.selectPlayerMode(
-                                        PlayerMode.WEBVIEW,
+                                    viewModel.selectPlayerEngine(
+                                        PlayerEngineMode.WEBVIEW_EMBED,
                                         exoPlayer.currentPosition
                                     )
                                 }
@@ -753,7 +757,7 @@ fun PlayerScreen(
                         }
                     }
 
-                    if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                    if (initialState.playerEngineMode == PlayerEngineMode.NATIVE_EXOPLAYER) {
                         val effectiveDuration = durationMs.coerceAtLeast(1L)
                         val displayPosition = if (isSeeking) sliderPreviewMs else currentPositionMs
                         val remaining = (durationMs - displayPosition).coerceAtLeast(0L)
@@ -877,13 +881,18 @@ private fun EmbeddedVideoPlayer(
                 val sourceUri = Uri.parse(mediaUrl)
                 val sourceScheme = sourceUri.scheme?.lowercase()
                 val sourceHost = sourceUri.host
+                val normalizedHost = sourceHost?.lowercase()
+                val isTrustedPlayerHost = normalizedHost == TRUSTED_PLAYER_HOST ||
+                    (BuildConfig.DEBUG &&
+                        normalizedHost != null &&
+                        normalizedHost in DEBUG_PLAYER_HOSTS)
                 if (sourceScheme !in setOf("http", "https") || sourceHost.isNullOrBlank()) {
                     onPlaybackError("URL stream tidak valid untuk WebView.")
                 }
 
                 WebView(context).apply {
                     setBackgroundColor(android.graphics.Color.BLACK)
-                    settings.javaScriptEnabled = false
+                    settings.javaScriptEnabled = isTrustedPlayerHost
                     settings.domStorageEnabled = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.allowFileAccess = false
@@ -954,6 +963,9 @@ private fun EmbeddedVideoPlayer(
         )
     }
 }
+
+private const val TRUSTED_PLAYER_HOST = "stream.xztstream.app"
+private val DEBUG_PLAYER_HOSTS = setOf("localhost", "127.0.0.1")
 
 @Composable
 private fun TrackSelectionSheetContent(

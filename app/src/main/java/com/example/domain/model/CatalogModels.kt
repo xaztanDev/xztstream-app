@@ -48,7 +48,8 @@ data class MediaTitle(
     val artworkKey: ArtworkKey,
     val posterUrl: String?,
     val backdropUrl: String?,
-    val isFeaturedHero: Boolean = false
+    val isFeaturedHero: Boolean = false,
+    val imdbId: String? = null
 )
 
 data class PlaybackProgress(

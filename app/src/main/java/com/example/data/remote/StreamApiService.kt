@@ -360,7 +360,9 @@ class StreamApiService(
 
     suspend fun resolveProviderExternalIds(title: MediaTitle): ProviderExternalIds =
         withContext(Dispatchers.IO) {
-            val knownIds = ProviderExternalIds.fromTitleId(title.id)
+            val idsFromTitleId = ProviderExternalIds.fromTitleId(title.id)
+            val knownImdbId = title.imdbId?.trim()?.takeIf { it.matches(Regex("tt\\d+")) }
+            val knownIds = idsFromTitleId.copy(imdbId = knownImdbId ?: idsFromTitleId.imdbId)
             val token = tmdbAccessToken.trim()
             if (
                 token.isEmpty() ||
@@ -402,7 +404,9 @@ class StreamApiService(
                     val externalIds = tmdbExternalIdsAdapter.fromJson(idsJson)
                         ?: throw IllegalArgumentException("Malformed TMDB external IDs response.")
                     resolvedIds = resolvedIds.copy(
-                        imdbId = externalIds.imdbId?.takeIf { it.isNotBlank() } ?: resolvedIds.imdbId
+                        imdbId = externalIds.imdbId
+                            ?.takeIf { it.matches(Regex("tt\\d+")) }
+                            ?: resolvedIds.imdbId
                     )
                 }
             } catch (cancelled: CancellationException) {
@@ -662,7 +666,9 @@ class StreamApiService(
             artworkKey = ArtworkKey.entries[index % ArtworkKey.entries.size],
             posterUrl = posterUrl,
             backdropUrl = backdropUrl,
-            isFeaturedHero = index == 0 && defaultShelf == ShelfCategory.TRENDING
+            isFeaturedHero = index == 0 && defaultShelf == ShelfCategory.TRENDING,
+            imdbId = dto.imdbId?.trim()?.takeIf { it.matches(Regex("tt\\d+")) }
+                ?: rawId.takeIf { it.matches(Regex("tt\\d+")) }
         )
     }
 

@@ -20,6 +20,9 @@ interface XztDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertCatalog(titles: List<CatalogTitleEntity>)
 
+    @Query("UPDATE cached_catalog SET imdbId = :imdbId WHERE id = :titleId")
+    suspend fun updateCatalogImdbId(titleId: String, imdbId: String)
+
     @Query("SELECT COUNT(*) FROM cached_catalog")
     suspend fun getCatalogCount(): Int
 

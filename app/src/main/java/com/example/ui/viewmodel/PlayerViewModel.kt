@@ -20,16 +20,16 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class PlayerMode {
-    EXOPLAYER,
-    WEBVIEW
+enum class PlayerEngineMode {
+    NATIVE_EXOPLAYER,
+    WEBVIEW_EMBED
 }
 
 data class PlayerInitialState(
     val isLoading: Boolean = true,
     val media: MediaTitle? = null,
     val resumePositionMs: Long = 0L,
-    val playerMode: PlayerMode = PlayerMode.EXOPLAYER,
+    val playerEngineMode: PlayerEngineMode = PlayerEngineMode.NATIVE_EXOPLAYER,
     val activeStreamUrl: String = "",
     val activeProviderName: String? = null,
     val availableStreams: List<ResolvedProviderStream> = emptyList(),
@@ -107,11 +107,12 @@ class PlayerViewModel(
                 )
                 return@launch
             }
+            val resolvedTitle = repository.getTitleById(titleId) ?: title
             val firstStream = streams.firstOrNull()
             if (firstStream == null) {
                 _state.value = PlayerInitialState(
                     isLoading = false,
-                    media = title,
+                    media = resolvedTitle,
                     errorMessage = "Stream tidak tersedia untuk provider ini."
                 )
                 return@launch
@@ -129,7 +130,7 @@ class PlayerViewModel(
             val firstProviderStream = firstStream.stream
             _state.value = PlayerInitialState(
                 isLoading = false,
-                media = title,
+                media = resolvedTitle,
                 resumePositionMs = savedMs,
                 activeStreamUrl = firstProviderStream.link,
                 activeProviderName = firstStream.providerName,
@@ -142,7 +143,7 @@ class PlayerViewModel(
 
     fun handleExoPlayerError(positionMs: Long): Boolean {
         val current = _state.value
-        if (current.playerMode != PlayerMode.EXOPLAYER) return false
+        if (current.playerEngineMode != PlayerEngineMode.NATIVE_EXOPLAYER) return false
 
         val nextIndex = current.activeStreamIndex + 1
         val next = current.availableStreams.getOrNull(nextIndex)
@@ -150,7 +151,7 @@ class PlayerViewModel(
             _state.value = current.copy(
                 isLoading = false,
                 resumePositionMs = positionMs.coerceAtLeast(0L),
-                playerMode = PlayerMode.EXOPLAYER,
+                playerEngineMode = PlayerEngineMode.NATIVE_EXOPLAYER,
                 activeStreamUrl = next.stream.link,
                 activeProviderName = next.providerName,
                 activeStreamIndex = nextIndex,
@@ -163,7 +164,7 @@ class PlayerViewModel(
         _state.value = current.copy(
             isLoading = false,
             resumePositionMs = positionMs.coerceAtLeast(0L),
-            playerMode = PlayerMode.WEBVIEW,
+            playerEngineMode = PlayerEngineMode.WEBVIEW_EMBED,
             errorMessage = null
         )
         return true
@@ -175,7 +176,7 @@ class PlayerViewModel(
         _state.value = current.copy(
             isLoading = false,
             resumePositionMs = positionMs.coerceAtLeast(0L),
-            playerMode = PlayerMode.EXOPLAYER,
+            playerEngineMode = PlayerEngineMode.NATIVE_EXOPLAYER,
             activeStreamUrl = selected.stream.link,
             activeProviderName = selected.providerName,
             activeStreamIndex = index,
@@ -184,13 +185,13 @@ class PlayerViewModel(
         )
     }
 
-    fun selectPlayerMode(mode: PlayerMode, positionMs: Long) {
+    fun selectPlayerEngine(mode: PlayerEngineMode, positionMs: Long) {
         val current = _state.value
         if (current.activeStreamUrl.isBlank()) return
         _state.value = current.copy(
             isLoading = false,
             resumePositionMs = positionMs.coerceAtLeast(0L),
-            playerMode = mode,
+            playerEngineMode = mode,
             errorMessage = null
         )
     }

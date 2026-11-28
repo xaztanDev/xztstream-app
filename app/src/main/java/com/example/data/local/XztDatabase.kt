@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         OfflineQueueEntity::class,
         ProviderEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class XztDatabase : RoomDatabase() {
@@ -45,6 +45,12 @@ abstract class XztDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `cached_catalog` ADD COLUMN `imdbId` TEXT")
+            }
+        }
+
         fun getInstance(context: Context): XztDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -52,7 +58,7 @@ abstract class XztDatabase : RoomDatabase() {
                     XztDatabase::class.java,
                     "xztstream_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

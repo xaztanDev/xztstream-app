@@ -34,7 +34,8 @@ data class CatalogTitleEntity(
     val posterUrl: String?,
     val backdropUrl: String?,
     val isFeaturedHero: Boolean,
-    val cachedAt: Long
+    val cachedAt: Long,
+    val imdbId: String? = null
 )
 
 @Entity(tableName = "watchlist")
@@ -103,7 +104,8 @@ fun CatalogTitleEntity.toDomain(): MediaTitle {
         artworkKey = resolvedArt,
         posterUrl = posterUrl,
         backdropUrl = backdropUrl,
-        isFeaturedHero = isFeaturedHero
+        isFeaturedHero = isFeaturedHero,
+        imdbId = imdbId
     )
 }
 
@@ -131,7 +133,8 @@ fun MediaTitle.toEntity(cachedAt: Long): CatalogTitleEntity = CatalogTitleEntity
     posterUrl = posterUrl,
     backdropUrl = backdropUrl,
     isFeaturedHero = isFeaturedHero,
-    cachedAt = cachedAt
+    cachedAt = cachedAt,
+    imdbId = imdbId
 )
 
 fun PlaybackProgressEntity.toDomain(): PlaybackProgress = PlaybackProgress(
