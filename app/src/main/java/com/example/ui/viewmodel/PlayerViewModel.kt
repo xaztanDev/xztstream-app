@@ -20,10 +20,16 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+enum class PlayerMode {
+    EXOPLAYER,
+    WEBVIEW
+}
+
 data class PlayerInitialState(
     val isLoading: Boolean = true,
     val media: MediaTitle? = null,
     val resumePositionMs: Long = 0L,
+    val playerMode: PlayerMode = PlayerMode.EXOPLAYER,
     val activeStreamUrl: String = "",
     val activeProviderName: String? = null,
     val availableStreams: List<ResolvedProviderStream> = emptyList(),
@@ -134,19 +140,59 @@ class PlayerViewModel(
         }
     }
 
-    fun tryNextStream(): Boolean {
+    fun handleExoPlayerError(positionMs: Long): Boolean {
         val current = _state.value
+        if (current.playerMode != PlayerMode.EXOPLAYER) return false
+
         val nextIndex = current.activeStreamIndex + 1
-        val next = current.availableStreams.getOrNull(nextIndex) ?: return false
+        val next = current.availableStreams.getOrNull(nextIndex)
+        if (next != null) {
+            _state.value = current.copy(
+                isLoading = false,
+                resumePositionMs = positionMs.coerceAtLeast(0L),
+                playerMode = PlayerMode.EXOPLAYER,
+                activeStreamUrl = next.stream.link,
+                activeProviderName = next.providerName,
+                activeStreamIndex = nextIndex,
+                streamSubtitles = next.stream.subtitles,
+                errorMessage = null
+            )
+            return true
+        }
+
         _state.value = current.copy(
             isLoading = false,
-            activeStreamUrl = next.stream.link,
-            activeProviderName = next.providerName,
-            activeStreamIndex = nextIndex,
-            streamSubtitles = next.stream.subtitles,
+            resumePositionMs = positionMs.coerceAtLeast(0L),
+            playerMode = PlayerMode.WEBVIEW,
             errorMessage = null
         )
         return true
+    }
+
+    fun selectStream(index: Int, positionMs: Long) {
+        val current = _state.value
+        val selected = current.availableStreams.getOrNull(index) ?: return
+        _state.value = current.copy(
+            isLoading = false,
+            resumePositionMs = positionMs.coerceAtLeast(0L),
+            playerMode = PlayerMode.EXOPLAYER,
+            activeStreamUrl = selected.stream.link,
+            activeProviderName = selected.providerName,
+            activeStreamIndex = index,
+            streamSubtitles = selected.stream.subtitles,
+            errorMessage = null
+        )
+    }
+
+    fun selectPlayerMode(mode: PlayerMode, positionMs: Long) {
+        val current = _state.value
+        if (current.activeStreamUrl.isBlank()) return
+        _state.value = current.copy(
+            isLoading = false,
+            resumePositionMs = positionMs.coerceAtLeast(0L),
+            playerMode = mode,
+            errorMessage = null
+        )
     }
 
     fun persistProgress(positionMs: Long, durationMs: Long) {

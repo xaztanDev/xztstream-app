@@ -6,6 +6,10 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.view.WindowManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
@@ -49,6 +53,8 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -111,6 +118,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.XztMotion
 import com.example.ui.viewmodel.PlayerViewModel
+import com.example.ui.viewmodel.PlayerMode
 import kotlinx.coroutines.delay
 
 private data class SelectableTrackOption(
@@ -226,6 +234,7 @@ fun PlayerScreen(
     var isLandscape by remember { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var showTracksSheet by remember { mutableStateOf(false) }
+    var serverMenuExpanded by remember { mutableStateOf(false) }
     var currentTracks by remember { mutableStateOf(Tracks.EMPTY) }
     var subtitleEnabled by remember(userSettings.subtitlesDefaultOn) {
         mutableStateOf(userSettings.subtitlesDefaultOn)
@@ -261,9 +270,10 @@ fun PlayerScreen(
     }
 
     // Keep screen awake while playing
-    DisposableEffect(isPlaying, activity) {
+    val shouldKeepScreenOn = isPlaying || initialState.playerMode == PlayerMode.WEBVIEW
+    DisposableEffect(shouldKeepScreenOn, activity) {
         val window = activity?.window
-        if (isPlaying) {
+        if (shouldKeepScreenOn) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -274,88 +284,101 @@ fun PlayerScreen(
     }
 
     // Attach listener and prepare MediaItem whenever stream URL changes
-    DisposableEffect(exoPlayer, initialState.activeStreamUrl) {
+    DisposableEffect(
+        exoPlayer,
+        initialState.activeStreamUrl,
+        initialState.playerMode,
+        initialState.resumePositionMs
+    ) {
         playerError = null
-        isBuffering = true
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-                if (!playing && exoPlayer.duration > 0L) {
-                    viewModel.persistProgress(exoPlayer.currentPosition, exoPlayer.duration)
+        if (initialState.playerMode == PlayerMode.WEBVIEW) {
+            exoPlayer.pause()
+            isPlaying = false
+            isBuffering = false
+            onDispose { }
+        } else {
+            isBuffering = true
+            val listener = object : Player.Listener {
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    isPlaying = playing
+                    if (!playing && exoPlayer.duration > 0L) {
+                        viewModel.persistProgress(exoPlayer.currentPosition, exoPlayer.duration)
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    isBuffering = playbackState == Player.STATE_BUFFERING
+                    if (playbackState == Player.STATE_READY) {
+                        durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                        playerError = null
+                    }
+                    if (playbackState == Player.STATE_ENDED && exoPlayer.duration > 0L) {
+                        viewModel.persistProgress(exoPlayer.duration, exoPlayer.duration)
+                    }
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    currentTracks = tracks
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (viewModel.handleExoPlayerError(exoPlayer.currentPosition)) {
+                        isBuffering = true
+                        isPlaying = true
+                        playerError = null
+                        return
+                    }
+                    isBuffering = false
+                    isPlaying = false
+                    playerError = if (networkStatus == NetworkStatus.OFFLINE) {
+                        "You are offline. Reconnect to stream \"${media.title}\" or retry once signal returns."
+                    } else {
+                        "Stream gagal dimuat (${error.errorCodeName}). Semua provider dan stream yang tersedia sudah dicoba."
+                    }
                 }
             }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_READY) {
-                    durationMs = exoPlayer.duration.coerceAtLeast(0L)
-                    playerError = null
+            exoPlayer.addListener(listener)
+            val subtitleConfigurations = initialState.streamSubtitles
+                .filter { subtitle ->
+                    subtitle.uri.startsWith("https://", ignoreCase = true) ||
+                        subtitle.uri.startsWith("http://", ignoreCase = true)
                 }
-                if (playbackState == Player.STATE_ENDED && exoPlayer.duration > 0L) {
-                    viewModel.persistProgress(exoPlayer.duration, exoPlayer.duration)
+                .map { subtitle ->
+                    val mimeType = when (subtitle.type?.lowercase()) {
+                        "vtt", "text/vtt" -> MimeTypes.TEXT_VTT
+                        "srt", "text/srt", "application/x-subrip" -> MimeTypes.APPLICATION_SUBRIP
+                        else -> MimeTypes.TEXT_VTT
+                    }
+                    val language = subtitle.normalizedLanguage()
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.uri))
+                        .setMimeType(mimeType)
+                        .setLanguage(language)
+                        .setLabel(subtitle.title ?: subtitle.language ?: "Subtitle")
+                        .setSelectionFlags(
+                            if (language == "id") C.SELECTION_FLAG_DEFAULT else 0
+                        )
+                        .build()
                 }
+            val mediaItem = MediaItem.Builder()
+                .setUri(initialState.activeStreamUrl)
+                .setSubtitleConfigurations(subtitleConfigurations)
+                .build()
+            exoPlayer.setMediaItem(mediaItem)
+            if (initialState.resumePositionMs > 0L) {
+                exoPlayer.seekTo(initialState.resumePositionMs)
             }
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
 
-            override fun onTracksChanged(tracks: Tracks) {
-                currentTracks = tracks
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                if (viewModel.tryNextStream()) {
-                    isBuffering = true
-                    isPlaying = true
-                    playerError = null
-                    return
+            onDispose {
+                val pos = exoPlayer.currentPosition
+                val dur = exoPlayer.duration
+                if (dur > 0L) {
+                    viewModel.persistProgress(pos, dur)
                 }
-                isBuffering = false
-                isPlaying = false
-                playerError = if (networkStatus == NetworkStatus.OFFLINE) {
-                    "You are offline. Reconnect to stream \"${media.title}\" or retry once signal returns."
-                } else {
-                    "Stream gagal dimuat (${error.errorCodeName}). Semua provider dan stream yang tersedia sudah dicoba."
-                }
+                exoPlayer.removeListener(listener)
             }
-        }
-        exoPlayer.addListener(listener)
-        val subtitleConfigurations = initialState.streamSubtitles
-            .filter { subtitle ->
-                subtitle.uri.startsWith("https://", ignoreCase = true) ||
-                    subtitle.uri.startsWith("http://", ignoreCase = true)
-            }
-            .map { subtitle ->
-                val mimeType = when (subtitle.type?.lowercase()) {
-                    "vtt", "text/vtt" -> MimeTypes.TEXT_VTT
-                    "srt", "text/srt", "application/x-subrip" -> MimeTypes.APPLICATION_SUBRIP
-                    else -> MimeTypes.TEXT_VTT
-                }
-                val language = subtitle.normalizedLanguage()
-                MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.uri))
-                    .setMimeType(mimeType)
-                    .setLanguage(language)
-                    .setLabel(subtitle.title ?: subtitle.language ?: "Subtitle")
-                    .setSelectionFlags(
-                        if (language == "id") C.SELECTION_FLAG_DEFAULT else 0
-                    )
-                    .build()
-            }
-        val mediaItem = MediaItem.Builder()
-            .setUri(initialState.activeStreamUrl)
-            .setSubtitleConfigurations(subtitleConfigurations)
-            .build()
-        exoPlayer.setMediaItem(mediaItem)
-        if (initialState.resumePositionMs > 0L) {
-            exoPlayer.seekTo(initialState.resumePositionMs)
-        }
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
-
-        onDispose {
-            val pos = exoPlayer.currentPosition
-            val dur = exoPlayer.duration
-            if (dur > 0L) {
-                viewModel.persistProgress(pos, dur)
-            }
-            exoPlayer.removeListener(listener)
         }
     }
 
@@ -417,22 +440,34 @@ fun PlayerScreen(
             }
             .testTag("player_root")
     ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    useController = false
-                    setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    keepScreenOn = true
-                    player = exoPlayer
-                }
-            },
-            update = { playerView ->
-                playerView.player = exoPlayer
-                playerView.keepScreenOn = isPlaying
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+        if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+            AndroidView(
+                factory = { ctx ->
+                    PlayerView(ctx).apply {
+                        useController = false
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        keepScreenOn = true
+                        player = exoPlayer
+                    }
+                },
+                update = { playerView ->
+                    playerView.player = exoPlayer
+                    playerView.keepScreenOn = isPlaying
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            EmbeddedVideoPlayer(
+                mediaUrl = initialState.activeStreamUrl,
+                onLoadingChanged = { isBuffering = it },
+                onPlaybackError = { message ->
+                    playerError = message
+                    isBuffering = false
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         if (isBuffering && playerError == null) {
             CircularProgressIndicator(
@@ -565,78 +600,80 @@ fun PlayerScreen(
                     }
                 }
 
-                // Center Transport Controls
-                Row(
-                    modifier = Modifier.align(Alignment.Center),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(28.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                            exoPlayer.seekTo(target)
-                            currentPositionMs = target
-                        },
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(CircleShape)
-                            .background(colorScheme.background.copy(alpha = 0.6f))
-                            .border(1.dp, colorScheme.outline, CircleShape)
-                            .testTag("player_rewind_button")
+                if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                    // Center Transport Controls
+                    Row(
+                        modifier = Modifier.align(Alignment.Center),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Replay10,
-                            contentDescription = "Rewind 10 seconds",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(28.dp)
-                        )
-                    }
+                        IconButton(
+                            onClick = {
+                                val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                                exoPlayer.seekTo(target)
+                                currentPositionMs = target
+                            },
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(colorScheme.background.copy(alpha = 0.6f))
+                                .border(1.dp, colorScheme.outline, CircleShape)
+                                .testTag("player_rewind_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Replay10,
+                                contentDescription = "Rewind 10 seconds",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
 
-                    IconButton(
-                        onClick = {
-                            if (exoPlayer.isPlaying) {
-                                exoPlayer.pause()
-                            } else {
-                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
-                                    exoPlayer.seekTo(0L)
+                        IconButton(
+                            onClick = {
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                } else {
+                                    if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                        exoPlayer.seekTo(0L)
+                                    }
+                                    exoPlayer.play()
                                 }
-                                exoPlayer.play()
-                            }
-                        },
-                        modifier = Modifier
-                            .size(68.dp)
-                            .clip(CircleShape)
-                            .background(colorScheme.primary)
-                            .testTag("player_play_pause_button")
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
+                            },
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(CircleShape)
+                                .background(colorScheme.primary)
+                                .testTag("player_play_pause_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
 
-                    IconButton(
-                        onClick = {
-                            val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                            val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                            exoPlayer.seekTo(target)
-                            currentPositionMs = target
-                        },
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(CircleShape)
-                            .background(colorScheme.background.copy(alpha = 0.6f))
-                            .border(1.dp, colorScheme.outline, CircleShape)
-                            .testTag("player_forward_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Forward10,
-                            contentDescription = "Forward 10 seconds",
-                            tint = TextPrimary,
-                            modifier = Modifier.size(28.dp)
-                        )
+                        IconButton(
+                            onClick = {
+                                val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                                val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                exoPlayer.seekTo(target)
+                                currentPositionMs = target
+                            },
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(CircleShape)
+                                .background(colorScheme.background.copy(alpha = 0.6f))
+                                .border(1.dp, colorScheme.outline, CircleShape)
+                                .testTag("player_forward_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Forward10,
+                                contentDescription = "Forward 10 seconds",
+                                tint = TextPrimary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
                     }
                 }
 
@@ -649,50 +686,119 @@ fun PlayerScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    val effectiveDuration = durationMs.coerceAtLeast(1L)
-                    val displayPosition = if (isSeeking) sliderPreviewMs else currentPositionMs
-                    val remaining = (durationMs - displayPosition).coerceAtLeast(0L)
-
-                    Slider(
-                        value = displayPosition.toFloat().coerceIn(0f, effectiveDuration.toFloat()),
-                        onValueChange = { value ->
-                            isSeeking = true
-                            sliderPreviewMs = value.toLong()
-                        },
-                        onValueChangeFinished = {
-                            exoPlayer.seekTo(sliderPreviewMs)
-                            currentPositionMs = sliderPreviewMs
-                            isSeeking = false
-                            if (durationMs > 0L) {
-                                viewModel.persistProgress(sliderPreviewMs, durationMs)
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { serverMenuExpanded = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("player_server_selector")
+                        ) {
+                            val modeLabel = if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                                "Native ExoPlayer"
+                            } else {
+                                "WebView (direct stream)"
                             }
-                        },
-                        valueRange = 0f..effectiveDuration.toFloat(),
-                        colors = SliderDefaults.colors(
-                            thumbColor = colorScheme.primary,
-                            activeTrackColor = colorScheme.primary,
-                            inactiveTrackColor = colorScheme.outline
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("player_seek_slider")
-                    )
+                            Text(
+                                text = "Pilih Server / Engine · $modeLabel",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = serverMenuExpanded,
+                            onDismissRequest = { serverMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Engine: Native ExoPlayer") },
+                                onClick = {
+                                    serverMenuExpanded = false
+                                    playerError = null
+                                    viewModel.selectPlayerMode(
+                                        PlayerMode.EXOPLAYER,
+                                        exoPlayer.currentPosition
+                                    )
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Engine: WebView (direct stream)") },
+                                onClick = {
+                                    serverMenuExpanded = false
+                                    playerError = null
+                                    viewModel.selectPlayerMode(
+                                        PlayerMode.WEBVIEW,
+                                        exoPlayer.currentPosition
+                                    )
+                                }
+                            )
+                            initialState.availableStreams.forEachIndexed { index, candidate ->
+                                val serverLabel = candidate.stream.server
+                                    .ifBlank { candidate.stream.quality }
+                                    .ifBlank { "Stream ${index + 1}" }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "Server ${index + 1}: ${candidate.providerName} · $serverLabel",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    onClick = {
+                                        serverMenuExpanded = false
+                                        playerError = null
+                                        isBuffering = true
+                                        viewModel.selectStream(index, exoPlayer.currentPosition)
+                                    }
+                                )
+                            }
+                        }
+                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatDurationMs(displayPosition),
-                            style = MonoTimecodeStyle,
-                            color = TextPrimary
+                    if (initialState.playerMode == PlayerMode.EXOPLAYER) {
+                        val effectiveDuration = durationMs.coerceAtLeast(1L)
+                        val displayPosition = if (isSeeking) sliderPreviewMs else currentPositionMs
+                        val remaining = (durationMs - displayPosition).coerceAtLeast(0L)
+
+                        Slider(
+                            value = displayPosition.toFloat().coerceIn(0f, effectiveDuration.toFloat()),
+                            onValueChange = { value ->
+                                isSeeking = true
+                                sliderPreviewMs = value.toLong()
+                            },
+                            onValueChangeFinished = {
+                                exoPlayer.seekTo(sliderPreviewMs)
+                                currentPositionMs = sliderPreviewMs
+                                isSeeking = false
+                                if (durationMs > 0L) {
+                                    viewModel.persistProgress(sliderPreviewMs, durationMs)
+                                }
+                            },
+                            valueRange = 0f..effectiveDuration.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = colorScheme.primary,
+                                activeTrackColor = colorScheme.primary,
+                                inactiveTrackColor = colorScheme.outline
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("player_seek_slider")
                         )
-                        Text(
-                            text = "-${formatDurationMs(remaining)}  /  ${formatDurationMs(durationMs)}",
-                            style = MonoTimecodeStyle,
-                            color = TextSecondary
-                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = formatDurationMs(displayPosition),
+                                style = MonoTimecodeStyle,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "-${formatDurationMs(remaining)}  /  ${formatDurationMs(durationMs)}",
+                                style = MonoTimecodeStyle,
+                                color = TextSecondary
+                            )
+                        }
                     }
                 }
             }
@@ -704,14 +810,7 @@ fun PlayerScreen(
                 title = "Playback Interrupted",
                 message = playerError ?: "Unable to stream video.",
                 primaryActionLabel = "Retry Stream",
-                onPrimaryAction = {
-                    playerError = null
-                    isBuffering = true
-                    exoPlayer.setMediaItem(MediaItem.fromUri(initialState.activeStreamUrl))
-                    exoPlayer.seekTo(currentPositionMs)
-                    exoPlayer.prepare()
-                    exoPlayer.playWhenReady = true
-                },
+                onPrimaryAction = { viewModel.loadStreamTarget() },
                 secondaryActionLabel = "Exit Player",
                 onSecondaryAction = onBack,
                 modifier = Modifier.fillMaxSize()
@@ -762,6 +861,97 @@ fun PlayerScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun EmbeddedVideoPlayer(
+    mediaUrl: String,
+    onLoadingChanged: (Boolean) -> Unit,
+    onPlaybackError: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    key(mediaUrl) {
+        AndroidView(
+            factory = { context ->
+                val sourceUri = Uri.parse(mediaUrl)
+                val sourceScheme = sourceUri.scheme?.lowercase()
+                val sourceHost = sourceUri.host
+                if (sourceScheme !in setOf("http", "https") || sourceHost.isNullOrBlank()) {
+                    onPlaybackError("URL stream tidak valid untuk WebView.")
+                }
+
+                WebView(context).apply {
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    settings.javaScriptEnabled = false
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    settings.setSupportMultipleWindows(false)
+                    webChromeClient = WebChromeClient()
+                    webViewClient = object : WebViewClient() {
+                        private fun isAllowedNavigation(candidate: Uri): Boolean {
+                            val candidateScheme = candidate.scheme?.lowercase()
+                            if (candidateScheme !in setOf("http", "https")) return false
+                            if (!candidate.host.equals(sourceHost, ignoreCase = true)) return false
+                            if (candidateScheme != sourceScheme) return false
+                            val sourcePort = sourceUri.port.takeUnless { it == -1 }
+                                ?: if (sourceScheme == "https") 443 else 80
+                            val candidatePort = candidate.port.takeUnless { it == -1 }
+                                ?: if (candidateScheme == "https") 443 else 80
+                            return candidatePort == sourcePort
+                        }
+
+                        override fun onPageStarted(
+                            view: WebView,
+                            url: String,
+                            favicon: android.graphics.Bitmap?
+                        ) {
+                            onLoadingChanged(true)
+                        }
+
+                        override fun onPageFinished(view: WebView, url: String) {
+                            onLoadingChanged(false)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView,
+                            request: WebResourceRequest
+                        ): Boolean = !isAllowedNavigation(request.url)
+
+                        override fun onReceivedError(
+                            view: WebView,
+                            request: WebResourceRequest,
+                            error: android.webkit.WebResourceError
+                        ) {
+                            if (request.isForMainFrame) {
+                                onLoadingChanged(false)
+                                onPlaybackError("WebView gagal memuat stream.")
+                            }
+                        }
+
+                        override fun onReceivedHttpError(
+                            view: WebView,
+                            request: WebResourceRequest,
+                            errorResponse: android.webkit.WebResourceResponse
+                        ) {
+                            if (request.isForMainFrame && errorResponse.statusCode >= 400) {
+                                onLoadingChanged(false)
+                                onPlaybackError(
+                                    "Server stream merespons HTTP ${errorResponse.statusCode}."
+                                )
+                            }
+                        }
+                    }
+                    if (sourceScheme in setOf("http", "https") && !sourceHost.isNullOrBlank()) {
+                        loadUrl(mediaUrl)
+                    }
+                }
+            },
+            modifier = modifier
+        )
     }
 }
 
