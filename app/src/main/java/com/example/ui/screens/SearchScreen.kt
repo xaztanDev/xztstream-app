@@ -282,7 +282,7 @@ fun SearchScreen(
 }
 
 @Composable
-private fun FacetChip(
+fun FacetChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -315,7 +315,7 @@ private fun FacetChip(
 }
 
 @Composable
-private fun SearchResultRow(
+fun SearchResultRow(
     media: MediaTitle,
     isInWatchlist: Boolean,
     onClick: () -> Unit,
@@ -412,6 +412,7 @@ private fun SearchResultRow(
                     tint = if (isInWatchlist) colorScheme.primary else TextSecondary
                 )
             }
+        }
         }
     }
 }
