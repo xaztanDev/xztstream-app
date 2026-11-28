@@ -1,0 +1,6 @@
+{
+  "name": "XZTstream",
+  "description": "High-contrast obsidian and crimson cinema streaming Android application with ExoPlayer playback, offline-resilient watchlist, playback progress resume, and multi-facet catalog search.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
