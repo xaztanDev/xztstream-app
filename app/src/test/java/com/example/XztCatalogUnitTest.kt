@@ -258,6 +258,20 @@ class XztCatalogUnitTest {
         )
 
         val apiService = StreamApiService()
+        assertEquals(
+            "https://cinemeta-catalogs.strem.io/top/catalog/movie/top/skip=20.json",
+            apiService.paginatedCatalogUrl(
+                "https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json",
+                page = 2
+            )
+        )
+        assertEquals(
+            "https://v3-cinemeta.strem.io/catalog/movie/top/search=Arrival/skip=40.json",
+            apiService.paginatedCatalogUrl(
+                "https://v3-cinemeta.strem.io/catalog/movie/top/search=Arrival.json",
+                page = 3
+            )
+        )
         val healthOk = apiService.parseHealthJson(
             """{"status":"healthy","timestamp":"2026-11-26T06:44:03.000Z"}"""
         )
@@ -284,5 +298,14 @@ class XztCatalogUnitTest {
         assertTrue(manifestOk.isSuccess)
         assertEquals(1, manifestOk.getOrThrow().size)
         assertEquals("valorafilm", manifestOk.getOrThrow().first().value)
+    }
+
+    @Test
+    fun streamApiService_rejectsRawImdbIdsAndHtmlAsCatalogJson() {
+        val apiService = StreamApiService()
+
+        assertTrue(apiService.parseCinemetaCatalogJson("tt33764258").isFailure)
+        assertTrue(apiService.parseCinemetaCatalogJson("<html>provider error</html>").isFailure)
+        assertTrue(apiService.parseCinemetaMetaJson("tt33764258").isFailure)
     }
 }

@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -24,7 +25,6 @@ data class PlayerInitialState(
     val resumePositionMs: Long = 0L,
     val activeStreamUrl: String = "",
     val streamSubtitles: List<ProviderSubtitle> = emptyList(),
-    val usingBackupSource: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -75,10 +75,11 @@ class PlayerViewModel(
                 baseUrl = currentSettings.baseApiUrl
             )
             val stream = streamsResult.getOrElse { error ->
+                Log.e(TAG, "Provider stream resolution failed for $titleId.", error)
                 _state.value = PlayerInitialState(
                     isLoading = false,
                     media = title,
-                    errorMessage = error.message ?: "Unable to resolve a provider stream."
+                    errorMessage = "Stream tidak tersedia untuk provider ini."
                 )
                 return@launch
             }
@@ -87,7 +88,7 @@ class PlayerViewModel(
                 _state.value = PlayerInitialState(
                     isLoading = false,
                     media = title,
-                    errorMessage = "The active provider did not return an HLS (.m3u8) stream."
+                    errorMessage = "Stream tidak tersedia untuk provider ini."
                 )
                 return@launch
             }
@@ -107,20 +108,9 @@ class PlayerViewModel(
                 resumePositionMs = savedMs,
                 activeStreamUrl = hlsStream.link,
                 streamSubtitles = hlsStream.subtitles,
-                usingBackupSource = false,
                 errorMessage = null
             )
         }
-    }
-
-    fun switchToBackupStream() {
-        val currentMedia = _state.value.media ?: return
-        _state.value = _state.value.copy(
-            activeStreamUrl = currentMedia.streamSource.backupUrl,
-            streamSubtitles = emptyList(),
-            usingBackupSource = true,
-            errorMessage = null
-        )
     }
 
     fun persistProgress(positionMs: Long, durationMs: Long) {
@@ -144,5 +134,9 @@ class PlayerViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return PlayerViewModel(titleId, restartFromStart, repository, settingsStore) as T
         }
+    }
+
+    private companion object {
+        const val TAG = "PlayerViewModel"
     }
 }

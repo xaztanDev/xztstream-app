@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.content.Context
+import android.util.Log
 import com.example.domain.model.ArtworkKey
 import com.example.domain.model.ContentType
 import com.example.domain.model.MediaTitle
@@ -11,12 +12,15 @@ import com.example.provider.ProviderManifestEntry
 import com.example.provider.ProviderManifestParser
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
+import com.squareup.moshi.JsonReader
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -29,6 +33,7 @@ import retrofit2.http.GET
 import retrofit2.http.Url
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import okio.Buffer
 
 @JsonClass(generateAdapter = true)
 data class StreamApiHealthResponse(
@@ -63,6 +68,16 @@ data class CinemetaMetaDto(
     @Json(name = "genre") val genre: List<String>? = null,
     @Json(name = "cast") val cast: List<String>? = null,
     @Json(name = "director") val director: List<String>? = null
+)
+
+data class RemoteCatalogPage(
+    val titles: List<MediaTitle>,
+    val hasMore: Boolean
+)
+
+private data class CinemetaFeedPage(
+    val titles: List<MediaTitle>,
+    val hasMore: Boolean
 )
 
 interface StreamBackendApi {
@@ -151,30 +166,25 @@ class StreamApiService(
             }
         }
 
-    suspend fun fetchRealCatalog(baseUrl: String = defaultBaseUrl): Result<List<MediaTitle>> =
+    suspend fun fetchRealCatalog(
+        baseUrl: String = defaultBaseUrl,
+        page: Int = 1
+    ): Result<RemoteCatalogPage> =
         withContext(Dispatchers.IO) {
             runCatching {
+                require(page >= 1) { "Catalog page must be at least 1." }
                 withTimeout(14_000L) {
                     coroutineScope {
                         val normalized = normalizeBaseUrl(baseUrl)
                         val customCatalogDeferred = async {
-                            runCatching {
-                                val resp = api.getRaw("$normalized/catalog.json")
-                                if (resp.isSuccessful) {
-                                    val body = resp.body()?.string().orEmpty()
-                                    val envelope = moshi.adapter(RemoteCatalogEnvelope::class.java).fromJson(body)
-                                    CatalogSchemaValidator.validateAndMap(envelope).getOrNull().orEmpty()
-                                } else {
-                                    emptyList()
-                                }
-                            }.getOrDefault(emptyList())
+                            if (page == 1) fetchCustomCatalog(normalized) else emptyList()
                         }
                         val trendingMoviesDeferred = async {
                             fetchCinemetaFeed(
                                 url = CINEMETA_TOP_MOVIES,
                                 defaultType = ContentType.MOVIE,
                                 defaultShelf = ShelfCategory.TRENDING,
-                                limit = 24
+                                page = page
                             )
                         }
                         val popularSeriesDeferred = async {
@@ -182,7 +192,7 @@ class StreamApiService(
                                 url = CINEMETA_TOP_SERIES,
                                 defaultType = ContentType.SERIES,
                                 defaultShelf = ShelfCategory.POPULAR,
-                                limit = 20
+                                page = page
                             )
                         }
                         val topRatedMoviesDeferred = async {
@@ -190,41 +200,54 @@ class StreamApiService(
                                 url = CINEMETA_FEATURED_MOVIES,
                                 defaultType = ContentType.MOVIE,
                                 defaultShelf = ShelfCategory.DRAMA,
-                                limit = 20
+                                page = page
                             )
                         }
 
+                        val trendingMovies = trendingMoviesDeferred.await()
+                        val popularSeries = popularSeriesDeferred.await()
+                        val topRatedMovies = topRatedMoviesDeferred.await()
                         val merged = (
                             customCatalogDeferred.await() +
-                                trendingMoviesDeferred.await() +
-                                popularSeriesDeferred.await() +
-                                topRatedMoviesDeferred.await()
+                                trendingMovies.titles +
+                                popularSeries.titles +
+                                topRatedMovies.titles
                             ).distinctBy { it.id }
 
                         if (merged.isEmpty()) {
-                            throw IllegalStateException("No catalog titles returned from stream API")
+                            if (page == 1) {
+                                throw IllegalStateException("No catalog titles returned from stream API")
+                            }
+                            return@coroutineScope RemoteCatalogPage(emptyList(), false)
                         }
 
                         val hasHero = merged.any { it.isFeaturedHero }
-                        if (hasHero) {
+                        val titles = if (hasHero || page > 1) {
                             merged
                         } else {
                             merged.mapIndexed { idx, item ->
                                 if (idx == 0) item.copy(isFeaturedHero = true) else item
                             }
                         }
+                        RemoteCatalogPage(
+                            titles = titles,
+                            hasMore = trendingMovies.hasMore ||
+                                popularSeries.hasMore ||
+                                topRatedMovies.hasMore
+                        )
                     }
                 }
             }
         }
 
-    suspend fun searchCatalog(query: String): Result<List<MediaTitle>> =
+    suspend fun searchCatalog(query: String, page: Int = 1): Result<RemoteCatalogPage> =
         withContext(Dispatchers.IO) {
             val trimmed = query.trim()
             if (trimmed.isEmpty()) {
-                return@withContext Result.success(emptyList())
+                return@withContext Result.success(RemoteCatalogPage(emptyList(), false))
             }
             runCatching {
+                require(page >= 1) { "Search page must be at least 1." }
                 val encoded = URLEncoder.encode(trimmed, Charsets.UTF_8.name()).replace("+", "%20")
                 withTimeout(10_000L) {
                     coroutineScope {
@@ -233,7 +256,7 @@ class StreamApiService(
                                 url = "$CINEMETA_V3_BASE/catalog/movie/top/search=$encoded.json",
                                 defaultType = ContentType.MOVIE,
                                 defaultShelf = ShelfCategory.TRENDING,
-                                limit = 20
+                                page = page
                             )
                         }
                         val seriesDeferred = async {
@@ -241,10 +264,15 @@ class StreamApiService(
                                 url = "$CINEMETA_V3_BASE/catalog/series/top/search=$encoded.json",
                                 defaultType = ContentType.SERIES,
                                 defaultShelf = ShelfCategory.POPULAR,
-                                limit = 15
+                                page = page
                             )
                         }
-                        (moviesDeferred.await() + seriesDeferred.await()).distinctBy { it.id }
+                        val movies = moviesDeferred.await()
+                        val series = seriesDeferred.await()
+                        RemoteCatalogPage(
+                            titles = (movies.titles + series.titles).distinctBy { it.id },
+                            hasMore = movies.hasMore || series.hasMore
+                        )
                     }
                 }
             }
@@ -303,19 +331,85 @@ class StreamApiService(
             }
         }
 
+    private suspend fun fetchCustomCatalog(baseUrl: String): List<MediaTitle> {
+        return try {
+            withTimeout(FEED_REQUEST_TIMEOUT_MS) {
+                val response = api.getRaw("$baseUrl/catalog.json")
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Custom catalog HTTP ${response.code()}")
+                }
+                val rawBody = response.body()?.string().orEmpty()
+                requireJsonObject(rawBody, "Custom catalog")
+                val envelope = moshi.adapter(RemoteCatalogEnvelope::class.java).fromJson(rawBody)
+                CatalogSchemaValidator.validateAndMap(envelope).getOrElse { throw it }
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            Log.w(TAG, "Custom catalog request timed out.", timeout)
+            emptyList()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Custom catalog request failed.", error)
+            emptyList()
+        }
+    }
+
     private suspend fun fetchCinemetaFeed(
         url: String,
         defaultType: ContentType,
         defaultShelf: ShelfCategory,
-        limit: Int
-    ): List<MediaTitle> = runCatching {
-        val response = api.getRaw(url)
-        if (!response.isSuccessful) return emptyList()
-        val rawBody = response.body()?.string().orEmpty()
-        parseCinemetaCatalogJson(rawBody, defaultType, defaultShelf)
-            .getOrDefault(emptyList())
-            .take(limit)
-    }.getOrDefault(emptyList())
+        page: Int
+    ): CinemetaFeedPage {
+        return try {
+            withTimeout(FEED_REQUEST_TIMEOUT_MS) {
+                val response = api.getRaw(paginatedCatalogUrl(url, page))
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Cinemeta catalog HTTP ${response.code()}")
+                }
+                val rawBody = response.body()?.string().orEmpty()
+                val responseItemCount = countCinemetaCatalogItems(rawBody)
+                val titles = parseCinemetaCatalogJson(rawBody, defaultType, defaultShelf).getOrThrow()
+                CinemetaFeedPage(
+                    titles = titles.take(FEED_PAGE_SIZE),
+                    hasMore = responseItemCount >= FEED_PAGE_SIZE
+                )
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            Log.w(TAG, "Cinemeta feed timed out: $url", timeout)
+            CinemetaFeedPage(emptyList(), false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Cinemeta feed failed: $url", error)
+            CinemetaFeedPage(emptyList(), false)
+        }
+    }
+
+    private fun countCinemetaCatalogItems(rawJson: String): Int {
+        requireJsonObject(rawJson, "Cinemeta catalog")
+        return cinemetaCatalogAdapter.fromJson(rawJson)?.metas?.size ?: 0
+    }
+
+    internal fun paginatedCatalogUrl(url: String, page: Int): String {
+        require(page >= 1) { "Catalog page must be at least 1." }
+        if (page == 1) return url
+        val offset = (page - 1) * FEED_PAGE_SIZE
+        return "${url.removeSuffix(".json")}/skip=$offset.json"
+    }
+
+    private fun requireJsonObject(rawJson: String, payloadName: String) {
+        if (rawJson.isBlank()) {
+            throw IllegalArgumentException("$payloadName response is empty.")
+        }
+        val reader = JsonReader.of(Buffer().writeUtf8(rawJson))
+        if (reader.peek() != JsonReader.Token.BEGIN_OBJECT) {
+            throw IllegalArgumentException("$payloadName response is not a JSON object.")
+        }
+        reader.readJsonValue()
+        if (reader.peek() != JsonReader.Token.END_DOCUMENT) {
+            throw IllegalArgumentException("$payloadName response contains trailing data.")
+        }
+    }
 
     fun parseHealthJson(rawJson: String): Result<StreamApiHealthResponse> {
         if (rawJson.isBlank()) {
@@ -343,6 +437,7 @@ class StreamApiService(
             return Result.failure(IllegalArgumentException("Catalog JSON is empty"))
         }
         return runCatching {
+            requireJsonObject(rawJson, "Cinemeta catalog")
             val parsed = cinemetaCatalogAdapter.fromJson(rawJson)
                 ?: throw IllegalArgumentException("Malformed Cinemeta catalog JSON")
             val metas = parsed.metas.orEmpty()
@@ -364,6 +459,7 @@ class StreamApiService(
             return Result.failure(IllegalArgumentException("Meta JSON is empty"))
         }
         return runCatching {
+            requireJsonObject(rawJson, "Cinemeta metadata")
             val envelope = cinemetaMetaAdapter.fromJson(rawJson)
             val dto = envelope?.meta ?: throw IllegalArgumentException("Malformed Cinemeta meta payload")
             mapCinemetaMetaToMediaTitle(dto, defaultType, ShelfCategory.TRENDING, 0)
@@ -431,8 +527,6 @@ class StreamApiService(
             ?: if (contentType == ContentType.SERIES) "Series Ensemble" else "Cinema Release"
 
         val shelf = resolveShelf(normalizedGenres, rating, defaultShelf)
-        val streamPair = PLAYABLE_STREAM_POOL[Math.floorMod(rawId.hashCode(), PLAYABLE_STREAM_POOL.size)]
-
         return MediaTitle(
             id = rawId,
             title = title,
@@ -448,12 +542,12 @@ class StreamApiService(
             director = directorName,
             shelfCategory = shelf,
             streamSource = StreamSource(
-                primaryUrl = streamPair.first,
-                backupUrl = streamPair.second,
-                isAdaptiveHls = streamPair.first.endsWith(".m3u8", ignoreCase = true),
-                qualityLabel = if (streamPair.first.endsWith(".m3u8", ignoreCase = true)) "1080p HLS" else "4K HDR",
-                subtitleLanguage = "English",
-                audioLanguages = listOf("English")
+                primaryUrl = "",
+                backupUrl = "",
+                isAdaptiveHls = false,
+                qualityLabel = "Provider Stream",
+                subtitleLanguage = null,
+                audioLanguages = emptyList()
             ),
             artworkKey = ArtworkKey.entries[index % ArtworkKey.entries.size],
             posterUrl = posterUrl,
@@ -493,23 +587,15 @@ class StreamApiService(
     }
 
     companion object {
+        private const val TAG = "StreamApiService"
+        private const val FEED_REQUEST_TIMEOUT_MS = 8_000L
+        private const val FEED_PAGE_SIZE = 20
         const val DEFAULT_BASE_API_URL = "https://backend-for-xztstream3.vercel.app"
         private const val MAX_PROVIDER_SCRIPT_LENGTH = 2_000_000
         private const val CINEMETA_TOP_MOVIES = "https://cinemeta-catalogs.strem.io/top/catalog/movie/top.json"
         private const val CINEMETA_TOP_SERIES = "https://cinemeta-catalogs.strem.io/top/catalog/series/top.json"
         private const val CINEMETA_FEATURED_MOVIES = "https://cinemeta-catalogs.strem.io/imdbRating/catalog/movie/imdbRating.json"
         private const val CINEMETA_V3_BASE = "https://v3-cinemeta.strem.io"
-
-        private val PLAYABLE_STREAM_POOL = listOf(
-            "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8" to
-                "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4",
-            "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4" to
-                "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8",
-            "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" to
-                "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
-            "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8" to
-                "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4"
-        )
 
         fun normalizeBaseUrl(rawUrl: String): String {
             val trimmed = rawUrl.trim().trimEnd('/')

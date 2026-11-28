@@ -151,7 +151,7 @@ fun PlayerScreen(
     if (media == null || initialState.activeStreamUrl.isBlank()) {
         ErrorRecoveryScreen(
             title = "Stream Unavailable",
-            message = initialState.errorMessage ?: "Unable to resolve playback stream.",
+            message = initialState.errorMessage ?: "Stream tidak tersedia untuk provider ini.",
             primaryActionLabel = "Go Back",
             onPrimaryAction = onBack,
             modifier = modifier
@@ -472,11 +472,7 @@ fun PlayerScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (initialState.usingBackupSource) {
-                                    "${media.streamSource.qualityLabel} • Backup Mirror"
-                                } else {
-                                    media.streamSource.qualityLabel
-                                },
+                                text = media.streamSource.qualityLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = TextSecondary
                             )
@@ -684,22 +680,8 @@ fun PlayerScreen(
                     exoPlayer.prepare()
                     exoPlayer.playWhenReady = true
                 },
-                secondaryActionLabel = if (!initialState.usingBackupSource &&
-                    media.streamSource.backupUrl != media.streamSource.primaryUrl
-                ) {
-                    "Try Backup Mirror"
-                } else {
-                    "Exit Player"
-                },
-                onSecondaryAction = {
-                    if (!initialState.usingBackupSource &&
-                        media.streamSource.backupUrl != media.streamSource.primaryUrl
-                    ) {
-                        viewModel.switchToBackupStream()
-                    } else {
-                        onBack()
-                    }
-                },
+                secondaryActionLabel = "Exit Player",
+                onSecondaryAction = onBack,
                 modifier = Modifier.fillMaxSize()
             )
         }

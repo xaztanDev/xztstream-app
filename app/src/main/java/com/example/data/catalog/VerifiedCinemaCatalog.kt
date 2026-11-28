@@ -129,7 +129,7 @@ object VerifiedCinemaCatalog {
             shelfCategory = ShelfCategory.POPULAR,
             streamSource = StreamSource(
                 primaryUrl = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-                backupUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                backupUrl = "",
                 isAdaptiveHls = true,
                 qualityLabel = "1080p HLS",
                 subtitleLanguage = null,
@@ -284,7 +284,7 @@ object VerifiedCinemaCatalog {
             director = "Jonas Weber",
             shelfCategory = ShelfCategory.POPULAR,
             streamSource = StreamSource(
-                primaryUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+                primaryUrl = "",
                 backupUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4",
                 isAdaptiveHls = false,
                 qualityLabel = "1080p HD",

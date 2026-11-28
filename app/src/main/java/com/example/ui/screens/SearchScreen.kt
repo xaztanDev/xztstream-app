@@ -39,14 +39,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.data.repository.XztCatalogRepository
 import com.example.domain.model.ContentType
 import com.example.domain.model.MediaTitle
@@ -251,35 +256,53 @@ fun SearchScreen(
                 )
             }
             else -> {
-                LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("search_results_list"),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item(key = "count") {
-                    Text(
-                        text = strings.resultsCount(uiState.results.size),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
-                    )
+                val resultsListState = rememberLazyListState()
+                LaunchedEffect(
+                    resultsListState,
+                    uiState.results.size,
+                    uiState.hasMoreResults,
+                    uiState.isSearching
+                ) {
+                    snapshotFlow {
+                        val layoutInfo = resultsListState.layoutInfo
+                        val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        layoutInfo.totalItemsCount > 0 &&
+                            lastVisibleIndex >= layoutInfo.totalItemsCount - 3
+                    }.distinctUntilChanged()
+                        .collect { reachedEnd ->
+                            if (reachedEnd) viewModel.loadNextPage()
+                        }
                 }
-                items(
-                    items = uiState.results,
-                    key = { it.id }
-                ) { media ->
-                    SearchResultRow(
-                        media = media,
-                        isInWatchlist = uiState.watchlistIds.contains(media.id),
-                        onClick = { onOpenDetail(media.id) },
-                        onToggleWatchlist = { viewModel.toggleWatchlist(media.id) }
-                    )
+                LazyColumn(
+                    state = resultsListState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("search_results_list"),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item(key = "count") {
+                        Text(
+                            text = strings.resultsCount(uiState.totalResults),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+                    items(
+                        items = uiState.results,
+                        key = { it.id }
+                    ) { media ->
+                        SearchResultRow(
+                            media = media,
+                            isInWatchlist = uiState.watchlistIds.contains(media.id),
+                            onClick = { onOpenDetail(media.id) },
+                            onToggleWatchlist = { viewModel.toggleWatchlist(media.id) }
+                        )
+                    }
                 }
             }
         }
     }
-}
 }
 
 @Composable

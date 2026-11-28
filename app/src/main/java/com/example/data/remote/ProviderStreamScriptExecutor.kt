@@ -78,8 +78,11 @@ internal class ProviderStreamScriptExecutor(context: Context) {
                                 baseUrl: ${JSONObject.quote(origin)}
                             }
                         })).then(function(streams) {
+                            if (!Array.isArray(streams)) {
+                                throw new Error("Provider response is not a JSON stream array");
+                            }
                             window.__xztStreamPayload = JSON.stringify({
-                                streams: Array.isArray(streams) ? streams : [],
+                                streams: streams,
                                 error: null
                             });
                         }).catch(function(error) {

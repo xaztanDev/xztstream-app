@@ -1,5 +1,6 @@
 package com.example.ui.viewmodel
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -29,7 +30,9 @@ data class SearchUiState(
     val results: List<MediaTitle> = emptyList(),
     val watchlistIds: Set<String> = emptySet(),
     val isSearching: Boolean = false,
-    val networkStatus: NetworkStatus = NetworkStatus.ONLINE
+    val networkStatus: NetworkStatus = NetworkStatus.ONLINE,
+    val totalResults: Int = 0,
+    val hasMoreResults: Boolean = false
 )
 
 internal fun mergeSearchCatalog(
@@ -49,9 +52,14 @@ class SearchViewModel(
     private val _selectedYearBand = MutableStateFlow(YearFilterBand.ALL)
     private val _selectedContentType = MutableStateFlow<ContentType?>(null)
     private val _isSearching = MutableStateFlow(false)
+    private val _visiblePage = MutableStateFlow(1)
+    private val _remotePageRefresh = MutableStateFlow(0)
 
     private var cachedRemoteQuery: String? = null
     private var cachedRemoteResults: List<MediaTitle> = emptyList()
+    private var cachedRemotePage = 1
+    private var cachedRemoteHasMore = false
+    private var isLoadingRemotePage = false
 
     private val debouncedQuery = _rawQuery
         .debounce(300L)
@@ -72,7 +80,7 @@ class SearchViewModel(
     }
 
     private val remoteSearchBaseFlow: Flow<Pair<String, List<MediaTitle>?>> =
-        combine(debouncedQuery, repository.networkStatus) { query, netStatus ->
+        combine(debouncedQuery, repository.networkStatus, _remotePageRefresh) { query, netStatus, _ ->
             query.trim() to netStatus
         }.flatMapLatest { (trimmedQuery, netStatus) ->
             flow {
@@ -88,14 +96,16 @@ class SearchViewModel(
                 } else {
                     _isSearching.value = true
                     emit(trimmedQuery to emptyList())
-                    val result = repository.searchRemoteCatalog(trimmedQuery)
-                    val remoteList = result.getOrNull()
-                    if (remoteList != null) {
+                    val result = repository.searchRemoteCatalog(trimmedQuery, page = 1)
+                    val remotePage = result.getOrNull()
+                    if (remotePage != null) {
                         cachedRemoteQuery = trimmedQuery
-                        cachedRemoteResults = remoteList
+                        cachedRemoteResults = remotePage.titles
+                        cachedRemotePage = 1
+                        cachedRemoteHasMore = remotePage.hasMore
                     }
                     _isSearching.value = false
-                    emit(trimmedQuery to remoteList)
+                    emit(trimmedQuery to remotePage?.titles)
                 }
             }
         }
@@ -107,7 +117,8 @@ class SearchViewModel(
         repository.watchlistIds,
         _isSearching,
         repository.isCatalogLoading,
-        repository.networkStatus
+        repository.networkStatus,
+        _visiblePage
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val filter = values[0] as SearchFilterState
@@ -120,6 +131,7 @@ class SearchViewModel(
         val searchingRemote = values[4] as Boolean
         val catalogLoading = values[5] as Boolean
         val networkStatus = values[6] as NetworkStatus
+        val visiblePage = values[7] as Int
 
         val trimmedQuery = filter.query.trim()
         val waitingForInitialCatalog = trimmedQuery.isEmpty() &&
@@ -136,17 +148,24 @@ class SearchViewModel(
             localCatalog
         }
 
-        val results = when {
+        val allResults = when {
             searchingRemote || waitingForInitialCatalog -> emptyList()
             else -> repository.filterCatalog(searchCatalog, filter)
         }
+        val results = allResults.take(visiblePage * RESULTS_PAGE_SIZE)
 
         SearchUiState(
             filterState = filter,
             results = results,
             watchlistIds = watchlistIds,
             isSearching = searchingRemote || waitingForInitialCatalog,
-            networkStatus = networkStatus
+            networkStatus = networkStatus,
+            totalResults = allResults.size,
+            hasMoreResults = allResults.size > results.size ||
+                (trimmedQuery.isNotEmpty() &&
+                    networkStatus == NetworkStatus.ONLINE &&
+                    remotePair.first == trimmedQuery &&
+                    cachedRemoteHasMore)
         )
     }.stateIn(
         scope = viewModelScope,
@@ -155,6 +174,7 @@ class SearchViewModel(
     )
 
     fun onQueryChange(newQuery: String) {
+        _visiblePage.value = 1
         _rawQuery.value = newQuery
         if (newQuery.trim().isNotEmpty() &&
             !cachedRemoteQuery.equals(newQuery.trim(), ignoreCase = true)
@@ -164,22 +184,71 @@ class SearchViewModel(
     }
 
     fun selectGenre(genre: String?) {
+        _visiblePage.value = 1
         _selectedGenre.value = if (_selectedGenre.value == genre) null else genre
     }
 
     fun selectYearBand(yearBand: YearFilterBand) {
+        _visiblePage.value = 1
         _selectedYearBand.value = if (_selectedYearBand.value == yearBand) YearFilterBand.ALL else yearBand
     }
 
     fun selectContentType(type: ContentType?) {
+        _visiblePage.value = 1
         _selectedContentType.value = if (_selectedContentType.value == type) null else type
     }
 
     fun clearAllFilters() {
+        _visiblePage.value = 1
         _rawQuery.value = ""
         _selectedGenre.value = null
         _selectedYearBand.value = YearFilterBand.ALL
         _selectedContentType.value = null
+    }
+
+    fun loadNextPage() {
+        val currentState = uiState.value
+        if (currentState.isSearching) return
+        if (currentState.results.size < currentState.totalResults) {
+            _visiblePage.value += 1
+            return
+        }
+        val query = currentState.filterState.query.trim()
+        if (
+            query.isEmpty() ||
+            currentState.networkStatus != NetworkStatus.ONLINE ||
+            !cachedRemoteHasMore ||
+            !cachedRemoteQuery.equals(query, ignoreCase = true) ||
+            isLoadingRemotePage
+        ) {
+            return
+        }
+
+        isLoadingRemotePage = true
+        _isSearching.value = true
+        viewModelScope.launch {
+            val requestedPage = cachedRemotePage + 1
+            val result = repository.searchRemoteCatalog(query, requestedPage)
+            val remotePage = result.getOrNull()
+            if (remotePage != null) {
+                cachedRemoteResults = (cachedRemoteResults + remotePage.titles)
+                    .distinctBy { it.id }
+                cachedRemotePage = requestedPage
+                cachedRemoteHasMore = remotePage.hasMore
+                _visiblePage.value += 1
+                _remotePageRefresh.value += 1
+            } else {
+                cachedRemoteHasMore = false
+                Log.w(
+                    TAG,
+                    "Unable to load search page $requestedPage.",
+                    result.exceptionOrNull()
+                )
+                _remotePageRefresh.value += 1
+            }
+            isLoadingRemotePage = false
+            _isSearching.value = false
+        }
     }
 
     fun toggleWatchlist(titleId: String) {
@@ -193,5 +262,10 @@ class SearchViewModel(
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return SearchViewModel(repository) as T
         }
+    }
+
+    private companion object {
+        const val TAG = "SearchViewModel"
+        const val RESULTS_PAGE_SIZE = 20
     }
 }

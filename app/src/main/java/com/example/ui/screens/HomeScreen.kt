@@ -34,7 +34,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,9 +46,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.domain.model.MediaTitle
 import com.example.domain.model.NetworkStatus
+import com.example.domain.model.ShelfCategory
 import com.example.ui.components.ContinueWatchingCard
 import com.example.ui.components.ErrorRecoveryScreen
 import com.example.ui.components.OfflineBanner
@@ -156,26 +163,65 @@ fun HomeScreen(
                     item(key = "shelf_${category.name}") {
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             ShelfHeader(title = category.title, count = titles.size)
-                            LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                items(
-                                    items = titles,
-                                    key = { "${category.name}_${it.id}" }
-                                ) { media ->
-                                    TitlePosterCard(
-                                        media = media,
-                                        isInWatchlist = ui.watchlistIds.contains(media.id),
-                                        onClick = { onOpenDetail(media.id) },
-                                        onToggleWatchlist = { viewModel.toggleWatchlist(media.id) }
-                                    )
-                                }
-                            }
+                            PagedTitleShelf(
+                                category = category,
+                                titles = titles,
+                                page = ui.shelfPage,
+                                watchlistIds = ui.watchlistIds,
+                                onReachEnd = { viewModel.loadMoreTitles(ui.shelfPage) },
+                                onOpenDetail = onOpenDetail,
+                                onToggleWatchlist = viewModel::toggleWatchlist
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PagedTitleShelf(
+    category: ShelfCategory,
+    titles: List<MediaTitle>,
+    page: Int,
+    watchlistIds: Set<String>,
+    onReachEnd: () -> Unit,
+    onOpenDetail: (String) -> Unit,
+    onToggleWatchlist: (String) -> Unit
+) {
+    val listState = rememberLazyListState()
+    val visibleTitles = remember(titles, page) {
+        titles.take(page * HomeViewModel.SHELF_PAGE_SIZE)
+    }
+
+    LaunchedEffect(listState, page, titles.size) {
+        snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            layoutInfo.totalItemsCount > 0 &&
+                lastVisibleIndex >= layoutInfo.totalItemsCount - 3
+        }.distinctUntilChanged()
+            .collect { reachedEnd ->
+                if (reachedEnd) onReachEnd()
+            }
+    }
+
+    LazyRow(
+        state = listState,
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        items(
+            items = visibleTitles,
+            key = { "${category.name}_${it.id}" }
+        ) { media ->
+            TitlePosterCard(
+                media = media,
+                isInWatchlist = watchlistIds.contains(media.id),
+                onClick = { onOpenDetail(media.id) },
+                onToggleWatchlist = { onToggleWatchlist(media.id) }
+            )
         }
     }
 }

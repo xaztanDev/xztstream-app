@@ -1,6 +1,5 @@
 package com.example.data.repository
 
-import android.util.Log
 import com.example.data.backup.BackupProgressDto
 import com.example.data.backup.BackupProviderDto
 import com.example.data.backup.BackupSettingsDto
@@ -18,6 +17,7 @@ import com.example.data.network.ConnectivityObserver
 import com.example.data.preferences.UserSettings
 import com.example.data.preferences.UserSettingsStore
 import com.example.data.remote.SafeCatalogProxyClient
+import com.example.data.remote.RemoteCatalogPage
 import com.example.data.remote.StreamApiHealthResponse
 import com.example.data.remote.StreamApiService
 import com.example.domain.model.CatalogLoadSource
@@ -57,6 +57,9 @@ class XztCatalogRepository(
 
     private val _isCatalogLoading = MutableStateFlow(false)
     val isCatalogLoading: StateFlow<Boolean> = _isCatalogLoading.asStateFlow()
+
+    private val _catalogHasMorePages = MutableStateFlow(false)
+    val catalogHasMorePages: StateFlow<Boolean> = _catalogHasMorePages.asStateFlow()
 
     private val searchDiscoveredTitles = MutableStateFlow<Map<String, MediaTitle>>(emptyMap())
 
@@ -106,6 +109,7 @@ class XztCatalogRepository(
 
     suspend fun initializeAndRefreshCatalog(): Result<CatalogLoadSource> = withContext(Dispatchers.IO) {
         _isCatalogLoading.value = true
+        _catalogHasMorePages.value = false
         try {
             val now = System.currentTimeMillis()
             val existingProviders = dao.getAllProvidersOnce()
@@ -140,6 +144,7 @@ class XztCatalogRepository(
 
             val net = connectivityObserver.refreshStatus()
             if (net == NetworkStatus.OFFLINE) {
+                _catalogHasMorePages.value = false
                 if (dao.getCatalogCount() == 0) {
                     dao.upsertCatalog(VerifiedCinemaCatalog.titles.map { it.toEntity(now) })
                     _catalogSource.value = CatalogLoadSource.BUNDLED_FALLBACK
@@ -156,15 +161,17 @@ class XztCatalogRepository(
             val baseUrl = settingsStore?.settings?.first()?.baseApiUrl ?: StreamApiService.DEFAULT_BASE_API_URL
             val remoteResult = streamApiService.fetchRealCatalog(baseUrl)
                 .recoverCatching { primaryErr ->
-                    proxyClient.fetchValidatedCatalog().getOrElse { throw primaryErr }
+                    val fallbackTitles = proxyClient.fetchValidatedCatalog().getOrElse { throw primaryErr }
+                    RemoteCatalogPage(fallbackTitles, hasMore = false)
                 }
 
             if (remoteResult.isSuccess) {
-                val remoteTitles = remoteResult.getOrThrow()
+                val remotePage = remoteResult.getOrThrow()
                 val updateTs = System.currentTimeMillis()
+                _catalogHasMorePages.value = remotePage.hasMore
                 dao.clearSampleCatalog()
                 dao.clearUnpinnedCatalog()
-                dao.upsertCatalog(remoteTitles.map { it.toEntity(updateTs) })
+                dao.upsertCatalog(remotePage.titles.map { it.toEntity(updateTs) })
                 _catalogSource.value = CatalogLoadSource.LIVE_PROXY
                 Result.success(_catalogSource.value)
             } else {
@@ -245,16 +252,33 @@ class XztCatalogRepository(
         dao.upsertProviders(entities)
     }
 
-    suspend fun searchRemoteCatalog(query: String): Result<List<MediaTitle>> = withContext(Dispatchers.IO) {
-        val result = streamApiService.searchCatalog(query)
-        result.onSuccess { items ->
-            if (items.isNotEmpty()) {
-                searchDiscoveredTitles.update { existing ->
-                    existing + items.associateBy { it.id }
+    suspend fun searchRemoteCatalog(query: String, page: Int = 1): Result<RemoteCatalogPage> =
+        withContext(Dispatchers.IO) {
+            val result = streamApiService.searchCatalog(query, page)
+            result.onSuccess { remotePage ->
+                if (remotePage.titles.isNotEmpty()) {
+                    searchDiscoveredTitles.update { existing ->
+                        existing + remotePage.titles.associateBy { it.id }
+                    }
                 }
             }
+            result
         }
-        result
+
+    suspend fun loadMoreCatalogPage(page: Int): Result<RemoteCatalogPage> = withContext(Dispatchers.IO) {
+        if (!_catalogHasMorePages.value) {
+            return@withContext Result.success(RemoteCatalogPage(emptyList(), false))
+        }
+        val baseUrl = settingsStore?.settings?.first()?.baseApiUrl
+            ?: StreamApiService.DEFAULT_BASE_API_URL
+        streamApiService.fetchRealCatalog(baseUrl, page).map { remotePage ->
+            if (remotePage.titles.isNotEmpty()) {
+                val updateTs = System.currentTimeMillis()
+                dao.upsertCatalog(remotePage.titles.map { it.toEntity(updateTs) })
+            }
+            _catalogHasMorePages.value = remotePage.hasMore
+            remotePage
+        }
     }
 
     suspend fun resolvePlaybackStreams(
@@ -269,31 +293,7 @@ class XztCatalogRepository(
             contentType = contentType,
             baseUrl = baseUrl
         )
-        if (remoteResult.isSuccess) {
-            return@withContext remoteResult
-        }
-
-        val builtInProvider = BuiltInProviders.byId(providerId) ?: return@withContext remoteResult
-        val builtInResult = runCatching {
-            builtInProvider.getStream(
-                link = title.streamSource.primaryUrl,
-                type = if (contentType == ContentType.SERIES) "series" else "movie"
-            )
-        }
-        return@withContext builtInResult.fold(
-            onSuccess = { streams ->
-                Log.w(
-                    TAG,
-                    "Provider script resolution failed for $providerId; using its native implementation.",
-                    remoteResult.exceptionOrNull()
-                )
-                Result.success(streams)
-            },
-            onFailure = { nativeError ->
-                remoteResult.exceptionOrNull()?.addSuppressed(nativeError)
-                remoteResult
-            }
-        )
+        remoteResult
     }
 
     suspend fun ensureTitleDetailsLoaded(titleId: String) = withContext(Dispatchers.IO) {
@@ -585,7 +585,6 @@ class XztCatalogRepository(
     }
 
     companion object {
-        private const val TAG = "XztCatalogRepository"
         const val DEFAULT_PROVIDER_ID = "xzt_main"
         val AVAILABLE_GENRES = listOf(
             "Action",
